@@ -20,6 +20,7 @@ import { join, dirname } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { openDb, dbPath, rowToNote, SCHEMA_VERSION } from "./db.ts";
+import { joinTags } from "./notes.ts";
 import type { Note } from "./types.ts";
 
 type ImportOpts = { force?: boolean; into?: string };
@@ -51,10 +52,12 @@ export const fileName = (n: Note) => `${String(n.id).padStart(4, "0")}-${slug(n.
 /** Frontmatter carries every non-derivable column, so this round-trips. */
 export function renderMarkdown(n: Note): string {
   const meta: Record<string, unknown> = { id: n.id, title: n.title, type: n.type, status: n.status };
-  if (n.project) meta.project = n.project;
-  if (n.site) meta.site = n.site;
-  if (n.jira) meta.jira = n.jira;
-  if (n.source) meta.source = n.source;
+  // != null, not truthiness: an empty string is a real stored value and
+  // truthiness would silently convert it to null on every round trip.
+  if (n.project != null) meta.project = n.project;
+  if (n.site != null) meta.site = n.site;
+  if (n.jira != null) meta.jira = n.jira;
+  if (n.source != null) meta.source = n.source;
   meta.tags = n.tags;
   meta.created_at = n.created_at;
   meta.updated_at = n.updated_at;
@@ -145,9 +148,10 @@ export function exportBundle(db: Database, out?: string): { path: string; count:
  * database that opens fine, counts fine, and finds nothing.
  */
 export function assertSearchable(db: Database, where: string): void {
-  const canary = db
-    .query("SELECT id, title FROM note WHERE status='active' ORDER BY id LIMIT 1")
-    .get() as any;
+  // Not filtered to active: an all-archived corpus would leave the canary null
+  // and fall through to the structural check, producing the generic
+  // "disk image is malformed" this ordering exists to avoid.
+  const canary = db.query("SELECT id, title FROM note ORDER BY id LIMIT 1").get() as any;
   if (canary) {
     const token = (String(canary.title).toLowerCase().match(/[a-z]{5,}/g) ?? [])[0];
     if (token) {
@@ -161,23 +165,40 @@ export function assertSearchable(db: Database, where: string): void {
       }
     }
   }
-  // Runs AFTER the canary, not before: on an index emptied out from under a
-  // populated content table (e.g. a botched 'delete-all' or a 'rebuild' that
-  // silently no-oped), this rank-1 check ALSO throws — SQLite reports content
-  // vs. index mismatches as "database disk image is malformed" — because the
-  // two no longer agree. That's real and still checked here, but the canary
-  // above catches the identical condition with a message that says what
-  // actually happened, so it must get first refusal.
+  // Runs AFTER the canary, not before. On an index emptied out from under a
+  // populated content table, this rank-1 check ALSO throws — SQLite reports the
+  // content/index mismatch as "database disk image is malformed". That is real
+  // and still worth checking, but it describes the symptom rather than the
+  // cause, so the canary gets first refusal and reports what actually happened.
   db.exec(`INSERT INTO note_fts(note_fts, rank) VALUES('integrity-check', 1)`);
 }
 
 /** Refuse to land on a populated database unless forced; back it up if forced. */
 function guardTarget(target: string, force: boolean): void {
   if (!existsSync(target)) return;
-  const db = new Database(target, { readonly: true });
-  const has = (db.query("SELECT count(*) c FROM sqlite_master WHERE name='note'").get() as any).c > 0;
-  const count = has ? (db.query("SELECT count(*) c FROM note").get() as any).c : 0;
-  db.close();
+  // readonly first, but fall back to read-write: opening a WAL-mode database
+  // whose -shm is absent (a hand-copied .db, which is exactly what someone
+  // carrying notes on a USB stick produces) fails to open readonly — but
+  // bun:sqlite's open is LAZY, so the constructor itself never throws; only
+  // the first actual query does, once it tries and fails to set up WAL
+  // coordination without write access. So the try/catch has to wrap the
+  // query too, not just `new Database(...)`, or the throw escapes uncaught
+  // and --force can never help because the guard never gets far enough to
+  // report "already holds N notes".
+  const countNotes = (db: Database): number => {
+    const has = (db.query("SELECT count(*) c FROM sqlite_master WHERE name='note'").get() as any).c > 0;
+    return has ? (db.query("SELECT count(*) c FROM note").get() as any).c : 0;
+  };
+  let count: number;
+  try {
+    const db = new Database(target, { readonly: true });
+    count = countNotes(db);
+    db.close();
+  } catch {
+    const db = new Database(target);
+    count = countNotes(db);
+    db.close();
+  }
   if (count === 0) return;
   if (!force) {
     throw new Error(`${target} already holds ${count} notes — pass --force to replace it (it will be backed up first)`);
@@ -203,9 +224,27 @@ export async function importBundle(src: string, opts: ImportOpts = {}): Promise<
 
     guardTarget(target, opts.force ?? false);
     mkdirSync(dirname(target), { recursive: true });
-    // Remove the sidecars too: a stale -wal against a replaced db is corruption.
-    for (const suffix of ["", "-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true });
-    renameSync(join(stage, "notes.db"), target);
+
+    // Stage BESIDE the target, never rename straight out of TMPDIR.
+    // renameSync cannot cross filesystems, and on Linux /tmp is tmpfs while
+    // $HOME is on disk — the default layout — so a direct rename fails with
+    // EXDEV on exactly the fresh machine this command exists to serve. Worse,
+    // the old code deleted the target FIRST, so that failure destroyed the
+    // database it was replacing.
+    //
+    // copyFileSync crosses devices; the final rename is same-directory and
+    // therefore atomic. The existing database is not removed until the
+    // replacement is already sitting next to it.
+    const staged = `${target}.incoming-${process.pid}`;
+    try {
+      copyFileSync(join(stage, "notes.db"), staged);
+      // Sidecars go too: a stale -wal against a replaced db is corruption.
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true });
+      renameSync(staged, target);
+    } catch (e) {
+      rmSync(staged, { force: true });
+      throw e;
+    }
 
     const db = openDb(target); // runs migrate()
     db.exec(`INSERT INTO note_fts(note_fts) VALUES('rebuild')`);
@@ -248,7 +287,7 @@ export async function importMarkdownDir(dir: string, opts: ImportOpts = {}): Pro
       ins.run(
         n.id, n.title, n.body, n.type, n.status,
         n.project, n.site, n.jira, n.source,
-        n.tags.join(" "), n.superseded_by, n.created_at, n.updated_at,
+        joinTags(n.tags), n.superseded_by, n.created_at, n.updated_at,
       );
     }
   })();

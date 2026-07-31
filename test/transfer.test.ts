@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.ts";
@@ -175,6 +175,48 @@ test("import refuses to overwrite a populated database without force", async () 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("forcing an import actually writes the backup it promises", async () => {
+  // The safety-critical half of --force. Asserting only the return count would
+  // pass even if the backup were never created.
+  const dir = tmp();
+  try {
+    const bundle = exportBundle(seeded(), join(dir, "b.tar.gz"));
+    const target = join(dir, "live.db");
+    await importBundle(bundle.path, { into: target });
+    await importBundle(bundle.path, { into: target, force: true });
+    const backups = readdirSync(dir).filter((f) => f.startsWith("live.db.bak-"));
+    expect(backups).toHaveLength(1);
+    // And the backup must actually hold the prior notes, not be an empty file.
+    expect((openDb(join(dir, backups[0])).query("SELECT count(*) c FROM note").get() as any).c).toBe(2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("markdown import rejects a whitespace tag instead of splitting it", async () => {
+  // Hand-edited frontmatter is untrusted input and must meet the same bar as
+  // brain_save. Without joinTags here, "two words" silently becomes two tags.
+  const dir = tmp();
+  try {
+    const md = join(dir, "md");
+    mkdirSync(md, { recursive: true });
+    writeFileSync(
+      join(md, "0001-bad.md"),
+      `---\nid: 1\ntitle: Bad\ntype: learning\nstatus: active\ntags:\n  - two words\ncreated_at: 2026-01-01T00:00:00.000Z\nupdated_at: 2026-01-01T00:00:00.000Z\n---\n\nbody\n`,
+    );
+    await expect(importMarkdownDir(md, { into: join(dir, "x.db") })).rejects.toThrow(/whitespace/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an empty-string field survives the markdown round trip as an empty string", () => {
+  const db = openDb(":memory:");
+  saveNote(db, { title: "T", body: "b", project: "" });
+  const back = parseMarkdown(renderMarkdown(getNote(db, 1)!));
+  expect(back.project).toBe("");
 });
 
 test("import replaces a populated database when forced", async () => {

@@ -40,7 +40,7 @@ const now = () => new Date().toISOString();
 
 /** Tags are stored space-separated, so a tag with whitespace would silently
  *  become two tags. Reject it at the boundary rather than corrupt the column. */
-function joinTags(tags: string[] | undefined): string {
+export function joinTags(tags: string[] | undefined): string {
   if (!tags) return "";
   for (const t of tags) {
     if (/\s/.test(t)) throw new Error(`tag contains whitespace: ${JSON.stringify(t)}`);
