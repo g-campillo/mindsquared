@@ -25,6 +25,18 @@ if (misses.length) {
   for (const p of misses) console.log(`  want ${p.expect.join(",").padEnd(8)} got ${p.top.slice(0, 5).join(",")}  ${p.query}`);
 }
 
+// The gate grades recall@5, but the shipped default is k=8. Report both, so a
+// pass is never mistaken for "every query works at the depth we actually serve".
+const atDeployedK = probes.filter((p) => p.top.some((id) => p.expect.includes(id))).length;
+console.log(`\nat the deployed k: ${atDeployedK}/${probes.length} queries surface a correct note somewhere in the results`);
+
+// Headroom, in whole queries. A gate that passes by one query on a growing
+// corpus will go red on its own — note 102 in this corpus records exactly that
+// happening to this eval before.
+const perQuery = 1 / probes.length;
+const headroom = Math.floor((m["recall@5"] - golden.gate["recall@5"]) / perQuery + 1e-9);
+console.log(`margin: ${headroom} quer${headroom === 1 ? "y" : "ies"} of headroom on recall@5`);
+
 const pass = m["recall@5"] >= golden.gate["recall@5"] && m["recall@3"] >= golden.gate["recall@3"];
 console.log(
   `\ngate: recall@5 >= ${golden.gate["recall@5"]} and recall@3 >= ${golden.gate["recall@3"]} -> ${pass ? "PASS" : "FAIL"}`,

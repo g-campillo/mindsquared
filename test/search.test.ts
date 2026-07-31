@@ -47,6 +47,8 @@ test("backfills from the OR leg when the AND leg under-fills k", () => {
   const db = seed();
   // Shares exactly one of the four query terms ("license") but not all four,
   // so it joins the OR leg but never the AND leg — the case backfill exists for.
+  // Without this row the base fixture has nothing for backfill to add and the
+  // assertion below is unsatisfiable.
   db.run(
     "INSERT INTO note (id,title,body) VALUES (5,'Unrelated title','A note that happens to mention license in passing.')",
   );
@@ -65,7 +67,9 @@ test("does not backfill when the AND leg already fills k", () => {
 });
 
 test("backfill never duplicates a note already returned by the AND leg", () => {
-  const r = search(seed(), "entellitrak license file path", 8);
+  const db = seed();
+  db.run("INSERT INTO note (id,title,body) VALUES (5,'Unrelated title','mentions license in passing')");
+  const r = search(db, "entellitrak license file path", 8);
   const ids = r.hits.map((h) => h.note.id);
   expect(new Set(ids).size).toBe(ids.length);
 });

@@ -36,6 +36,9 @@ export function probe(db: Database, golden: Golden, k = 8): Probe[] {
  * unsolicited injection, which no longer happens.
  */
 export function score(probes: Probe[]): Metrics {
+  // Guard against a silently truncated golden set: every metric divides by
+  // probes.length, so dropping queries rescales rather than fails.
+  if (probes.length === 0) throw new Error("score(): no probes — golden set is empty");
   const hitAt = (p: Probe, k: number) =>
     p.top.slice(0, k).some((id) => p.expect.includes(id)) ? 1 : 0;
   const rr = (p: Probe) => {

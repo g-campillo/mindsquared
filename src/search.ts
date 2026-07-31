@@ -76,15 +76,18 @@ export function search(
   // keyword legs with a vector leg that always supplied ~50 candidates. With
   // embeddings gone nothing backfills, so an AND leg returning 1 row for k=8
   // leaves 7 slots empty and the better answer unqueried. Measured on the real
-  // corpus: "postgres bigint coming back as a string in javascript" AND-matched
-  // one weaker note while the correct answer sat at OR-rank 1.
+  // corpus: a six-term query AND-matched a single weaker note while the correct
+  // answer sat at OR-rank 1 and was never retrieved.
   //
   // AND hits keep their ranks, so backfilling can only add candidates below
   // them — recall can rise, and no full-term match is ever displaced.
   const rows = [...andRows];
   if (andRows.length < k && tokens.length > 1) {
     const seen = new Set(andRows.map((r) => Number(r.id)));
-    for (const r of runLeg(db, matchExpr(tokens, "OR"), k, filters)) {
+    // Over-fetch by the number of AND hits: the OR leg re-returns every AND hit
+    // (they match some terms too), and those are deduped away. Asking for only
+    // k would leave backfill short by exactly andRows.length rows.
+    for (const r of runLeg(db, matchExpr(tokens, "OR"), k + andRows.length, filters)) {
       if (rows.length >= k) break;
       if (seen.has(Number(r.id))) continue;
       seen.add(Number(r.id));
