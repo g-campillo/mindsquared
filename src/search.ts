@@ -20,7 +20,13 @@ function buildFilters(f: Filters): { sql: string; params: unknown[] } {
   if (f.project) { sql.push("AND n.project = ?"); params.push(f.project); }
   if (f.site) { sql.push("AND n.site = ?"); params.push(f.site); }
   // Padded on both sides so 'vpn' does not match the tag 'vpn-split'.
-  if (f.tag) { sql.push("AND (' ' || n.tags || ' ') LIKE ?"); params.push(`% ${f.tag} %`); }
+  // % and _ are LIKE metacharacters and must be escaped: unescaped, the tag
+  // 'etk_import' also matches 'etkXimport', and the tag '%' matches every
+  // tagged note in the corpus.
+  if (f.tag) {
+    sql.push("AND (' ' || n.tags || ' ') LIKE ? ESCAPE '\\'");
+    params.push(`% ${f.tag.replace(/[%_\\]/g, "\\$&")} %`);
+  }
   if (f.after) { sql.push("AND n.updated_at >= ?"); params.push(f.after); }
   if (f.before) { sql.push("AND n.updated_at <= ?"); params.push(f.before); }
   return { sql: sql.join("\n      "), params };

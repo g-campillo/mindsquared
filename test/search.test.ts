@@ -42,6 +42,7 @@ test("falls back to OR when the AND leg finds nothing", () => {
 
 test("excludes archived notes", () => {
   const r = search(seed(), "licenses archived");
+  expect(r.hits.length).toBeGreaterThan(0);
   expect(r.hits.every((h) => h.note.id !== 4)).toBe(true);
 });
 
@@ -86,9 +87,12 @@ test("respects k", () => {
   expect(r.hits).toHaveLength(1);
 });
 
-test("returns a snippet drawn from the body", () => {
+test("returns a snippet drawn from the body, not the title", () => {
   const r = search(seed(), "entellitrak license");
-  expect(r.hits[0].snippet.length).toBeGreaterThan(0);
+  // Asserting only length > 0 would pass with the wrong snippet column index.
+  // 'property' appears in the body and nowhere in the title.
+  expect(r.hits[0].note.id).toBe(1);
+  expect(r.hits[0].snippet).toContain("property");
 });
 
 test("a query containing an FTS5 operator does not throw", () => {
@@ -99,4 +103,24 @@ test("bm25 scores are ordered best-first (ascending, negative)", () => {
   const r = search(seed(), "license read import");
   const scores = r.hits.map((h) => h.score);
   expect(scores).toEqual([...scores].sort((a, b) => a - b));
+});
+
+test("filters by updated_at range", () => {
+  const db = seed();
+  db.run("UPDATE note SET updated_at='2020-01-01T00:00:00.000Z' WHERE id=1");
+  db.run("UPDATE note SET updated_at='2030-01-01T00:00:00.000Z' WHERE id=2");
+  expect(search(db, "read", 8, { after: "2025-01-01T00:00:00.000Z" }).hits.map((h) => h.note.id))
+    .toEqual([2]);
+  expect(search(db, "read", 8, { before: "2025-01-01T00:00:00.000Z" }).hits.map((h) => h.note.id))
+    .toEqual([1]);
+});
+
+test("a tag filter cannot be used as a LIKE wildcard", () => {
+  const db = seed();
+  db.run("INSERT INTO note (id,title,body,tags) VALUES (6,'Underscore','vpn text','etk_import')");
+  db.run("INSERT INTO note (id,title,body,tags) VALUES (7,'Decoy','vpn text','etkXimport')");
+  // '_' is a single-character LIKE wildcard; unescaped it matches the decoy too.
+  expect(search(db, "vpn", 8, { tag: "etk_import" }).hits.map((h) => h.note.id)).toEqual([6]);
+  // '%' unescaped would match every tagged note.
+  expect(search(db, "vpn", 8, { tag: "%" }).hits).toHaveLength(0);
 });
