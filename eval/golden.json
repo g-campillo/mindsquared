@@ -1,0 +1,202 @@
+{
+  "baselineRecordedAt": "2026-07-25T18:57:44.177Z",
+  "engine": "postgres + pgvector + nomic-embed-text (recorded, for comparison only)",
+  "baseline": {
+    "recall@1": 0.867,
+    "recall@3": 1,
+    "recall@5": 1,
+    "mrr": 0.922
+  },
+  "gate": {
+    "recall@5": 0.95,
+    "recall@3": 0.9
+  },
+  "queries": [
+    {
+      "query": "where does entellitrak read the license file path from",
+      "expect": [
+        48
+      ]
+    },
+    {
+      "query": "how do I get a fresh entellitrak sandbox database provisioned",
+      "expect": [
+        49
+      ]
+    },
+    {
+      "query": "why is the MRIT report hitting a 15 minute wall",
+      "expect": [
+        16
+      ]
+    },
+    {
+      "query": "are all entellitrak config timeout values in milliseconds",
+      "expect": [
+        15
+      ]
+    },
+    {
+      "query": "changing the from address on TX HHSC outbound mail",
+      "expect": [
+        39
+      ]
+    },
+    {
+      "query": "how does the brain decide whether to inject a note into a prompt",
+      "expect": [
+        58,
+        61
+      ]
+    },
+    {
+      "query": "subprocess output stops halfway with no error",
+      "expect": [
+        52
+      ]
+    },
+    {
+      "query": "setting up the brain from scratch on a new mac",
+      "expect": [
+        57,
+        64
+      ]
+    },
+    {
+      "query": "okta login autofill breaking on the pi vpn",
+      "expect": [
+        33
+      ]
+    },
+    {
+      "query": "guarding against unbounded UPDATE and DELETE in the sql mcp",
+      "expect": [
+        22
+      ]
+    },
+    {
+      "query": "storing site credentials in the macos keychain instead of dotenv",
+      "expect": [
+        47
+      ]
+    },
+    {
+      "query": "do I need to rerun bootstrap.sh after pulling etk code",
+      "expect": [
+        42
+      ]
+    },
+    {
+      "query": "swift language server go to definition inside intellij",
+      "expect": [
+        13
+      ]
+    },
+    {
+      "query": "spanish and portuguese localization for the picky app",
+      "expect": [
+        11
+      ]
+    },
+    {
+      "query": "face id prompt not firing when returning from background",
+      "expect": [
+        9
+      ]
+    },
+    {
+      "query": "report slow because a security predicate runs per row",
+      "expect": [
+        35
+      ]
+    },
+    {
+      "query": "nightly sftp import of employee records",
+      "expect": [
+        32
+      ]
+    },
+    {
+      "query": "entellitrak.license.file",
+      "expect": [
+        48
+      ]
+    },
+    {
+      "query": "NLContextualEmbedding anisotropic z-score",
+      "expect": [
+        58
+      ]
+    },
+    {
+      "query": "openconnect-sso",
+      "expect": [
+        33
+      ]
+    },
+    {
+      "query": "spring.config.additional-location tomcat context descriptor",
+      "expect": [
+        48
+      ]
+    },
+    {
+      "query": "the client wanted a different font in the emails",
+      "expect": [
+        34
+      ]
+    },
+    {
+      "query": "what did I work on for TX HHSC",
+      "expect": [
+        39,
+        34,
+        46,
+        36
+      ]
+    },
+    {
+      "query": "recent picky app work",
+      "expect": [
+        11,
+        9
+      ]
+    },
+    {
+      "query": "why does my relevance gate fire on completely unrelated questions",
+      "expect": [
+        58
+      ]
+    },
+    {
+      "query": "grep -q keeps returning false inside a pipeline",
+      "expect": [
+        60
+      ]
+    },
+    {
+      "query": "does ollama support cross encoder reranking",
+      "expect": [
+        59
+      ]
+    },
+    {
+      "query": "postgres bigint coming back as a string in javascript",
+      "expect": [
+        60
+      ]
+    },
+    {
+      "query": "zsh says command not found for my echo marker",
+      "expect": [
+        51
+      ]
+    },
+    {
+      "query": "compiled bun binary cannot find its own path",
+      "expect": [
+        60
+      ]
+    }
+  ]
+}
