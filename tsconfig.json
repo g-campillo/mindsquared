@@ -1,6 +1,11 @@
 {
   "compilerOptions": {
-    "lib": ["ESNext"],
+    // DOM is required, not cosmetic: @modelcontextprotocol/sdk's transport.d.ts
+    // references HeadersInit, which lives in the DOM lib. Without it `tsc
+    // --noEmit` fails inside node_modules from Task 8 onward. Bun implements
+    // fetch/Headers as web standards, so DOM is the correct home for those
+    // types here. Do not strip this as "unused".
+    "lib": ["ESNext", "DOM"],
     "target": "ESNext",
     "module": "ESNext",
     "moduleResolution": "bundler",

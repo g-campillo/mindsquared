@@ -63,12 +63,20 @@ test("brain_search says how many results matched every term", async () => {
   const { client } = await connect();
   // "entellitrak license" alone AND-matches only note 1 (fullMatchCount ==
   // hits.length == 1), which is the documented all-full/silent case, not a
-  // mix. Adding "read" (present, via the porter stem of "reads"/"read", in
-  // BOTH notes) keeps note 1 a full match on all three terms while backfilling
-  // note 2 as a partial match on "read" alone — a genuine mix, which is what
-  // this test is meant to exercise.
+  // mix. Three terms are needed to get a genuine mix out of this two-note
+  // fixture: adding "read" (present, via the porter stem of "reads"/"read",
+  // in BOTH notes) keeps note 1 a full match on all three terms while
+  // backfilling note 2 as a partial match on "read" alone.
   const out = textOf(await client.callTool({ name: "brain_search", arguments: { query: "entellitrak license read" } }));
-  expect(out).toMatch(/matched all terms/);
+  // Assert the exact counts, not just the phrase "matched all terms": that
+  // phrase alone doesn't prove this is the mix branch specifically (wrong
+  // counts, e.g. a mis-tallied fullMatchCount, would still satisfy a loose
+  // pattern), and it's a substring careless enough to risk colliding with
+  // wording elsewhere (the loose-match branch also talks about notes
+  // "matched" and containing "all terms", just not contiguously today).
+  // "1 of 2" pins down exactly what happened: note 1 matched all three terms,
+  // note 2 was backfilled on "read" alone.
+  expect(out).toMatch(/1 of 2 matched all terms/);
   await client.close();
 });
 
