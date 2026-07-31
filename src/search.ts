@@ -64,19 +64,37 @@ export function search(
 ): SearchResult {
   const tokens = tokenize(query);
   if (tokens.length === 0) {
-    return { hits: [], matchMode: "none", message: "query too generic, add a distinctive term" };
+    return { hits: [], matchMode: "none", fullMatchCount: 0, message: "query too generic, add a distinctive term" };
   }
 
-  let rows = runLeg(db, matchExpr(tokens, "AND"), k, filters);
-  let mode: "all" | "any" = "all";
+  const andRows = runLeg(db, matchExpr(tokens, "AND"), k, filters);
 
-  if (rows.length === 0 && tokens.length > 1) {
-    rows = runLeg(db, matchExpr(tokens, "OR"), k, filters);
-    mode = "any";
+  // Backfill from the OR leg whenever the AND leg UNDER-FILLS k — not only when
+  // it returns nothing.
+  //
+  // The Postgres engine could use all-or-nothing here because RRF fused these
+  // keyword legs with a vector leg that always supplied ~50 candidates. With
+  // embeddings gone nothing backfills, so an AND leg returning 1 row for k=8
+  // leaves 7 slots empty and the better answer unqueried. Measured on the real
+  // corpus: "postgres bigint coming back as a string in javascript" AND-matched
+  // one weaker note while the correct answer sat at OR-rank 1.
+  //
+  // AND hits keep their ranks, so backfilling can only add candidates below
+  // them — recall can rise, and no full-term match is ever displaced.
+  const rows = [...andRows];
+  if (andRows.length < k && tokens.length > 1) {
+    const seen = new Set(andRows.map((r) => Number(r.id)));
+    for (const r of runLeg(db, matchExpr(tokens, "OR"), k, filters)) {
+      if (rows.length >= k) break;
+      if (seen.has(Number(r.id))) continue;
+      seen.add(Number(r.id));
+      rows.push(r);
+    }
   }
 
   return {
-    matchMode: rows.length === 0 ? "none" : mode,
+    matchMode: rows.length === 0 ? "none" : andRows.length > 0 ? "all" : "any",
+    fullMatchCount: andRows.length,
     hits: rows.map((r, i) => ({
       note: rowToNote(r),
       score: Number(r.score),

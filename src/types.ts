@@ -59,5 +59,8 @@ export type Hit = {
 export type SearchResult = {
   hits: Hit[];
   matchMode: "all" | "any" | "none";
+  /** How many of `hits` came from the AND leg, i.e. contained every query term.
+   *  The remainder were backfilled from the OR leg and matched only some. */
+  fullMatchCount: number;
   message?: string;
 };
