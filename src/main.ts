@@ -34,6 +34,10 @@ switch (cmd) {
       process.exit(2);
     }
     const k = Number(flag("-k") ?? 8);
+    if (!Number.isFinite(k) || k < 1) {
+      console.error(`-k must be a positive number, got ${JSON.stringify(flag("-k"))}`);
+      process.exit(2);
+    }
     const r = search(openDb(), q, k);
     if (r.hits.length === 0) {
       console.error(r.message ?? "no hits");
@@ -49,6 +53,10 @@ switch (cmd) {
 
   case "get": {
     const id = Number(rest[0]);
+    if (!Number.isFinite(id)) {
+      console.error(`usage: brain get <id> — got ${JSON.stringify(rest[0] ?? "")}`);
+      process.exit(2);
+    }
     const n = getNote(openDb(), id);
     if (!n) {
       console.error(`no note with id ${id}`);
@@ -136,17 +144,47 @@ switch (cmd) {
     const db = openDb();
     const { user_version } = db.query("PRAGMA user_version").get() as any;
     console.log(`schema:  v${user_version} (binary knows v${SCHEMA_VERSION})`);
-    console.log(`notes:   ${(db.query("SELECT count(*) c FROM note WHERE status='active'").get() as any).c} active`);
+    const active = (db.query("SELECT count(*) c FROM note WHERE status='active'").get() as any).c;
+    console.log(`notes:   ${active} active`);
     const integrity = db.query("PRAGMA integrity_check").get() as any;
     console.log(`sqlite:  ${integrity.integrity_check}`);
+
+    // TWO fts checks, because they catch different failures and the obvious one
+    // catches neither. Verified against a deliberately wiped index:
+    //   bare 'integrity-check'        -> passes. Blind. Detects nothing.
+    //   'integrity-check' with rank 1 -> "database disk image is malformed"
+    //   canary MATCH                  -> 0 hits
+    // rank 1 finds structural corruption. The canary finds an index that is
+    // structurally valid but does not actually contain the corpus — what a
+    // failed rebuild or a half-applied migration looks like, and the state in
+    // which every search silently returns nothing.
+    let ftsOk = true;
     try {
-      db.exec(`INSERT INTO note_fts(note_fts) VALUES('integrity-check')`);
-      console.log(`fts:     ok`);
+      db.exec(`INSERT INTO note_fts(note_fts, rank) VALUES('integrity-check', 1)`);
     } catch (e) {
       console.log(`fts:     CORRUPT — ${(e as Error).message}`);
-      console.log(`         recover with: brain import --from-markdown <dir>`);
+      ftsOk = false;
+    }
+    if (ftsOk && active > 0) {
+      const canary = db
+        .query("SELECT id, title FROM note WHERE status='active' ORDER BY id LIMIT 1")
+        .get() as any;
+      const token = (String(canary.title).toLowerCase().match(/[a-z]{5,}/g) ?? [])[0];
+      if (token) {
+        const hits = (
+          db.query("SELECT count(*) c FROM note_fts WHERE note_fts MATCH ?").get(`"${token}"`) as any
+        ).c;
+        if (hits === 0) {
+          console.log(`fts:     STALE — searching "${token}" from note ${canary.id} finds nothing`);
+          ftsOk = false;
+        }
+      }
+    }
+    if (!ftsOk) {
+      console.log(`         rebuild with: brain import --from-markdown <dir>`);
       process.exit(1);
     }
+    console.log(`fts:     ok`);
     break;
   }
 

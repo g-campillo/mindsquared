@@ -73,6 +73,55 @@ test("get exits 1 for a missing id", async () => {
   expect(r.code).toBe(1);
 });
 
+test("doctor detects a wiped FTS index instead of reporting ok", async () => {
+  // doctor's entire job. The bare `integrity-check` passes on a wiped index —
+  // verified — so this test is what stops that blindness coming back.
+  const dir = mkdtempSync(join(tmpdir(), "brain-fts-"));
+  const wiped = join(dir, "wiped.db");
+  const db = openDb(wiped);
+  saveNote(db, { title: "Entellitrak license path", body: "read from config" });
+  db.exec("INSERT INTO note_fts(note_fts) VALUES('delete-all')");
+  db.close();
+
+  const p = Bun.spawn(["bun", "run", MAIN, "doctor"], {
+    env: { ...process.env, BRAIN_DB: wiped },
+    stdout: "pipe", stderr: "pipe", stdin: "ignore",
+  });
+  const out = await new Response(p.stdout).text();
+  expect(await p.exited).not.toBe(0);
+  expect(out).toMatch(/CORRUPT|STALE/);
+});
+
+test("doctor reports ok on a healthy database", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "brain-ok-"));
+  const healthy = join(dir, "ok.db");
+  const db = openDb(healthy);
+  saveNote(db, { title: "Entellitrak license path", body: "read from config" });
+  db.close();
+
+  const p = Bun.spawn(["bun", "run", MAIN, "doctor"], {
+    env: { ...process.env, BRAIN_DB: healthy },
+    stdout: "pipe", stderr: "pipe", stdin: "ignore",
+  });
+  const out = await new Response(p.stdout).text();
+  expect(await p.exited).toBe(0);
+  expect(out).toContain("fts:     ok");
+});
+
+test("a non-numeric -k is rejected rather than crashing in SQLite", async () => {
+  const r = await run("search", "-q", "eab import", "-k", "abc");
+  expect(r.code).toBe(2);
+  expect(r.stderr).toMatch(/-k must be a positive number/);
+  expect(r.stderr).not.toMatch(/SQLiteError|at .*\.ts:/);
+});
+
+test("a non-numeric get id is rejected with usage, not 'id NaN'", async () => {
+  const r = await run("get", "abc");
+  expect(r.code).toBe(2);
+  expect(r.stderr).toMatch(/usage: brain get/);
+  expect(r.stdout).not.toContain("NaN");
+});
+
 test("mcp writes ONLY JSON-RPC to stdout", async () => {
   // The single most important property of this binary: anything non-JSON on
   // stdout corrupts the protocol and breaks every Claude Code session.
