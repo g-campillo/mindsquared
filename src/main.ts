@@ -1,0 +1,171 @@
+#!/usr/bin/env bun
+/**
+ * Single binary entrypoint.
+ *
+ * CRITICAL for `mcp`: stdout is the JSON-RPC stream. Anything else written
+ * there corrupts the protocol, so every diagnostic in this process goes to
+ * stderr.
+ */
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { openDb, dbPath, SCHEMA_VERSION } from "./db.ts";
+import { search } from "./search.ts";
+import { getNote, updateNote, renderLine, renderNote } from "./notes.ts";
+import { buildServer } from "./mcp.ts";
+
+const [cmd, ...rest] = process.argv.slice(2);
+const flag = (name: string): string | undefined => {
+  const i = rest.indexOf(name);
+  return i >= 0 ? rest[i + 1] : undefined;
+};
+const has = (name: string) => rest.includes(name);
+
+switch (cmd) {
+  case "mcp": {
+    const server = buildServer(openDb());
+    await server.connect(new StdioServerTransport());
+    console.error(`brain MCP server on stdio · ${dbPath()}`);
+    break; // stays alive on the transport
+  }
+
+  case "search": {
+    const q = flag("-q") ?? flag("--query") ?? rest.filter((a) => !a.startsWith("-")).join(" ");
+    if (!q) {
+      console.error('usage: brain search -q "your query" [-k 8]');
+      process.exit(2);
+    }
+    const k = Number(flag("-k") ?? 8);
+    const r = search(openDb(), q, k);
+    if (r.hits.length === 0) {
+      console.error(r.message ?? "no hits");
+      process.exit(1);
+    }
+    console.error(`match: ${r.matchMode}`);
+    for (const h of r.hits) {
+      console.log(renderLine(h.note, ` · ${h.score.toFixed(4)}`));
+      console.log(`         ${h.snippet}`);
+    }
+    break;
+  }
+
+  case "get": {
+    const id = Number(rest[0]);
+    const n = getNote(openDb(), id);
+    if (!n) {
+      console.error(`no note with id ${id}`);
+      process.exit(1);
+    }
+    console.log(renderNote(n));
+    break;
+  }
+
+  case "edit": {
+    const { renderMarkdown, parseMarkdown } = await import("./transfer.ts");
+    const db = openDb();
+    const id = Number(rest[0]);
+    const n = getNote(db, id);
+    if (!n) {
+      console.error(`no note with id ${id}`);
+      process.exit(1);
+    }
+    const tmp = `${process.env.TMPDIR ?? "/tmp"}/brain-${id}.md`;
+    await Bun.write(tmp, renderMarkdown(n));
+    const editor = process.env.EDITOR ?? "vi";
+    const p = Bun.spawnSync([editor, tmp], { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+    if (p.exitCode !== 0) {
+      console.error(`${editor} exited ${p.exitCode}; nothing saved`);
+      process.exit(1);
+    }
+    const edited = parseMarkdown(await Bun.file(tmp).text());
+    updateNote(db, {
+      id,
+      title: edited.title,
+      body: edited.body,
+      type: edited.type,
+      project: edited.project,
+      site: edited.site,
+      jira: edited.jira,
+      tags: edited.tags,
+    });
+    console.error(`updated note ${id}`);
+    break;
+  }
+
+  case "export": {
+    const { exportBundle, exportMarkdownDir } = await import("./transfer.ts");
+    const db = openDb();
+    const target = rest.find((a) => !a.startsWith("-"));
+    const r = has("--markdown") ? exportMarkdownDir(db, target) : exportBundle(db, target);
+    console.error(`${r.count} notes -> ${r.path}`);
+    break;
+  }
+
+  case "import": {
+    const { importBundle, importMarkdownDir } = await import("./transfer.ts");
+    const src = rest.find((a) => !a.startsWith("-"));
+    if (!src) {
+      console.error("usage: brain import <bundle.tar.gz> | brain import --from-markdown <dir>");
+      process.exit(2);
+    }
+    const n = has("--from-markdown")
+      ? await importMarkdownDir(src, { force: has("--force") })
+      : await importBundle(src, { force: has("--force") });
+    console.error(`imported ${n} notes`);
+    break;
+  }
+
+  case "install": {
+    const bin = process.execPath;
+    // remove-then-add is the idempotent form: `add` alone fails if the entry
+    // already exists, and there is no `--force` on it.
+    Bun.spawnSync(["claude", "mcp", "remove", "brain", "-s", "user"], { stderr: "ignore" });
+    const p = Bun.spawnSync(["claude", "mcp", "add", "brain", "-s", "user", "--", bin, "mcp"], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (p.exitCode !== 0) {
+      console.error("failed — is the `claude` CLI on PATH?");
+      process.exit(1);
+    }
+    console.error(`registered: ${bin} mcp`);
+    break;
+  }
+
+  case "doctor": {
+    const path = dbPath();
+    console.log(`db:      ${path}`);
+    const db = openDb();
+    const { user_version } = db.query("PRAGMA user_version").get() as any;
+    console.log(`schema:  v${user_version} (binary knows v${SCHEMA_VERSION})`);
+    console.log(`notes:   ${(db.query("SELECT count(*) c FROM note WHERE status='active'").get() as any).c} active`);
+    const integrity = db.query("PRAGMA integrity_check").get() as any;
+    console.log(`sqlite:  ${integrity.integrity_check}`);
+    try {
+      db.exec(`INSERT INTO note_fts(note_fts) VALUES('integrity-check')`);
+      console.log(`fts:     ok`);
+    } catch (e) {
+      console.log(`fts:     CORRUPT — ${(e as Error).message}`);
+      console.log(`         recover with: brain import --from-markdown <dir>`);
+      process.exit(1);
+    }
+    break;
+  }
+
+  default:
+    console.error(
+      [
+        "brain — persistent knowledge base for Claude Code",
+        "",
+        "  brain mcp                        run the stdio MCP server",
+        '  brain search -q "..." [-k 8]     query the brain',
+        "  brain get <id>                   print one note",
+        "  brain edit <id>                  edit one note in $EDITOR",
+        "  brain export [path.tar.gz]       bundle -> ~/Downloads by default",
+        "  brain export --markdown [dir]    loose .md files -> ~/Downloads by default",
+        "  brain import <path.tar.gz>       restore a bundle",
+        "  brain import --from-markdown <dir>",
+        "  brain install                    register the MCP server with Claude Code",
+        "  brain doctor                     health check",
+      ].join("\n"),
+    );
+    process.exit(cmd ? 2 : 0);
+}
