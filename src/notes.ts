@@ -181,8 +181,19 @@ export function renderNote(n: Note): string {
 // Cross-references
 // ---------------------------------------------------------------------------
 
-/** How this corpus writes references: "[id 41]", "note 48", "notes 15 and 61". */
-export const REF = /(\[id\s+|\bnotes?\s+|\bid\s+)(\d+(?:\s*(?:,|and|&)\s*\d+)*)/gi;
+/**
+ * How this corpus writes NOTE references: "[id 41]", "note 48", "notes 15 and 61".
+ *
+ * A bare "id 41" is deliberately NOT matched, even though the old Postgres REF
+ * accepted it. This corpus is full of database work and uses "id N" for table
+ * rows — `T_PAO_AUTHENTICATION_TYPE` ID 2, `T_EU_EMAIL_TEMPLATE` (id 39),
+ * category ID 1. Measured on the real 126-note corpus: all 62 distinct bare
+ * "id N" occurrences were row references and none was a note reference, yet
+ * they produced 29 of the graph's 130 edges — 22% of every "Related" link was
+ * wrong. A false edge is worse than a missing one: it sends a reader to an
+ * unrelated note, where a missing one merely isn't shown.
+ */
+export const REF = /(\[id\s+|\bnotes?\s+)(\d+(?:\s*(?:,|and|&)\s*\d+)*)/gi;
 
 /** Every note id referenced by this text, in order of appearance. */
 export const refIds = (text: string): number[] =>
@@ -193,22 +204,27 @@ export const refIds = (text: string): number[] =>
  *
  * Inbound is resolved by running refIds over every active body in JS rather
  * than by a SQL pattern. SQLite has no regex, and at this corpus size reading
- * every body costs well under a millisecond — which buys exactness the old
- * Postgres LIKE could not manage: it silently missed the list form, so
- * "notes 15 and 61" never registered as inbound for 61.
+ * every body costs ~1.1ms per call (measured: median 1.14ms, p95 1.35ms over
+ * 126 notes) — which buys exactness the old Postgres LIKE could not manage: it
+ * silently missed the list form, so "notes 15 and 61" never registered as
+ * inbound for 61.
  */
 export function relatedNotes(
   db: Database,
   note: Note,
   max = 8,
 ): { outbound: Note[]; inbound: Note[] } {
-  const wanted = [...new Set(refIds(note.body))]
-    .filter((n) => n !== note.id && Number.isFinite(n))
-    .slice(0, max);
+  const wanted = [...new Set(refIds(note.body))].filter(
+    (n) => n !== note.id && Number.isFinite(n),
+  );
 
+  // Filter BEFORE slicing, matching the inbound side. Slicing first lets an
+  // early archived or deleted reference consume one of the `max` slots and
+  // silently under-fill, hiding valid references that appear later in the body.
   const outbound = wanted
     .map((id) => getNote(db, id))
-    .filter((n): n is Note => n !== null && n.status === "active");
+    .filter((n): n is Note => n !== null && n.status === "active")
+    .slice(0, max);
 
   const rows = db
     .query("SELECT id, body FROM note WHERE status='active' AND id <> ?")
