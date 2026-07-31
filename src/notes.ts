@@ -54,8 +54,19 @@ function checkType(type: string | undefined): string {
   return type;
 }
 
-/** max(id)+1, never a reused id: the corpus cross-references itself by id, so a
- *  recycled id would silently re-point old references at new content. */
+/**
+ * max(id)+1.
+ *
+ * This is only collision-free while NOTHING HARD-DELETES A NOTE. Deleting the
+ * highest-id note frees that id, and the next save hands it to unrelated
+ * content — silently re-pointing every existing "[id 41]" reference at the new
+ * note. Archiving keeps the row and therefore keeps the id reserved, which is
+ * why archive, not delete, is the only removal this system offers.
+ *
+ * If a hard-delete path is ever added, this must become a persisted high-water
+ * mark (or the column must become AUTOINCREMENT, which maintains one) BEFORE
+ * that path ships.
+ */
 function nextId(db: Database): number {
   const { next } = db.query("SELECT COALESCE(MAX(id),0)+1 AS next FROM note").get() as any;
   return Number(next);
