@@ -10,6 +10,7 @@
  */
 import { SQL } from "bun";
 import { openDb } from "../src/db.ts";
+import { hyphenateTag } from "./tags.ts";
 
 const PG =
   process.env.BRAIN_DB_URL ??
@@ -26,18 +27,35 @@ const pg = new SQL(PG);
 const rows = (await pg`SELECT * FROM note ORDER BY id`) as any[];
 console.error(`read ${rows.length} notes from postgres`);
 
-// Tags become a space-separated column, so a tag containing whitespace would be
-// silently split into two. Fail loudly instead of corrupting the data.
-const bad = rows.flatMap((r) =>
+// A tag that is empty or entirely whitespace has nothing to hyphenate and
+// cannot be represented in a space-separated column at all. Refuse rather than
+// drop it silently.
+const unrepresentable = rows.flatMap((r) =>
   (r.tags ?? [])
-    .filter((t: string) => /\s/.test(t))
+    .filter((t: string) => t.trim() === "")
     .map((t: string) => `  note ${r.id}: ${JSON.stringify(t)}`),
 );
-if (bad.length) {
-  console.error(`REFUSING: ${bad.length} tag(s) contain whitespace:`);
-  console.error(bad.join("\n"));
-  console.error("Fix them in Postgres (or slugify here deliberately), then re-run.");
+if (unrepresentable.length) {
+  console.error(`REFUSING: ${unrepresentable.length} tag(s) are empty or whitespace-only:`);
+  console.error(unrepresentable.join("\n"));
+  console.error("These cannot be represented in a space-separated column. Fix them, then re-run.");
   process.exit(1);
+}
+
+// Tags become a space-separated column, so a tag containing whitespace would be
+// silently split into two. Convert each whitespace run to a single hyphen and
+// print every conversion: an audited transform, not a silent slugify. Postgres
+// keeps the originals verbatim, as does the Step 1 pg_dump.
+const conversions = rows.flatMap((r) =>
+  (r.tags ?? [])
+    .filter((t: string) => hyphenateTag(t) !== t)
+    .map((t: string) => `  note ${r.id}: ${JSON.stringify(t)} -> ${JSON.stringify(hyphenateTag(t))}`),
+);
+if (conversions.length) {
+  console.error(`converting ${conversions.length} tag(s) containing whitespace:`);
+  console.error(conversions.join("\n"));
+} else {
+  console.error("no tags required conversion");
 }
 
 const db = openDb(out);
@@ -62,7 +80,7 @@ db.transaction(() => {
     ins.run(
       Number(r.id), r.title, r.body, r.type, r.status,
       r.project ?? null, r.site ?? null, r.jira ?? null, r.source ?? null,
-      (r.tags ?? []).join(" "),
+      (r.tags ?? []).map(hyphenateTag).join(" "),
       r.superseded_by == null ? null : Number(r.superseded_by),
       iso(r.created_at), iso(r.updated_at),
     );
