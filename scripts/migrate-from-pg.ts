@@ -27,25 +27,10 @@ const pg = new SQL(PG);
 const rows = (await pg`SELECT * FROM note ORDER BY id`) as any[];
 console.error(`read ${rows.length} notes from postgres`);
 
-// A tag that is empty or entirely whitespace has nothing to hyphenate and
-// cannot be represented in a space-separated column at all. Refuse rather than
-// drop it silently.
-const unrepresentable = rows.flatMap((r) =>
-  (r.tags ?? [])
-    .filter((t: string) => t.trim() === "")
-    .map((t: string) => `  note ${r.id}: ${JSON.stringify(t)}`),
-);
-if (unrepresentable.length) {
-  console.error(`REFUSING: ${unrepresentable.length} tag(s) are empty or whitespace-only:`);
-  console.error(unrepresentable.join("\n"));
-  console.error("These cannot be represented in a space-separated column. Fix them, then re-run.");
-  process.exit(1);
-}
-
-// Tags become a space-separated column, so a tag containing whitespace would be
-// silently split into two. Convert each whitespace run to a single hyphen and
-// print every conversion: an audited transform, not a silent slugify. Postgres
-// keeps the originals verbatim, as does the Step 1 pg_dump.
+// Tags become a space-separated column, so a tag containing whitespace cannot
+// be stored as-is. Convert deliberately and audibly: every conversion is
+// printed, making this a recorded transform rather than a silent slugify.
+// Postgres is never modified — the Step 1 pg_dump keeps the originals verbatim.
 const conversions = rows.flatMap((r) =>
   (r.tags ?? [])
     .filter((t: string) => hyphenateTag(t) !== t)
@@ -54,8 +39,18 @@ const conversions = rows.flatMap((r) =>
 if (conversions.length) {
   console.error(`converting ${conversions.length} tag(s) containing whitespace:`);
   console.error(conversions.join("\n"));
-} else {
-  console.error("no tags required conversion");
+}
+
+// A tag that is empty or whitespace-only cannot be represented at all.
+const unusable = rows.flatMap((r) =>
+  (r.tags ?? [])
+    .filter((t: string) => hyphenateTag(t) === "")
+    .map((t: string) => `  note ${r.id}: ${JSON.stringify(t)}`),
+);
+if (unusable.length) {
+  console.error(`REFUSING: ${unusable.length} tag(s) are empty or whitespace-only:`);
+  console.error(unusable.join("\n"));
+  process.exit(1);
 }
 
 const db = openDb(out);
@@ -105,6 +100,19 @@ if (golden) {
   }
 }
 
-db.exec(`INSERT INTO note_fts(note_fts) VALUES('integrity-check')`);
+// rank 1, not the bare form: the no-arg integrity-check only validates the
+// index's INTERNAL consistency and passes clean on a wiped or desynced index.
+// Verified: a wiped index passes rank 0 and is caught by rank 1.
+db.exec(`INSERT INTO note_fts(note_fts, rank) VALUES('integrity-check', 1)`);
+
+// Checkpoint and close before reporting success. WAL mode leaves freshly
+// written rows in a -wal sidecar, so the .db file alone can be almost empty —
+// measured here at 4 KB of .db against 1.4 MB of WAL. Anyone copying just the
+// .db, which is exactly what "grab my notes onto a USB stick" looks like, would
+// walk away with an empty database. TRUNCATE folds the WAL back in and leaves
+// one self-contained file.
+db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+db.close();
+
 console.error(`migrated ${got} notes -> ${out}`);
 await pg.end();

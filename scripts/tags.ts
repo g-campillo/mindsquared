@@ -1,24 +1,17 @@
 /**
- * Tag normalisation shared by the migration and its verifier.
+ * Tag normalisation for the one-time Postgres migration.
  *
- * SQLite stores tags as one space-separated column, so a tag containing
- * whitespace would silently split into two on the way back out — and the first
- * time such a note were edited and re-saved, the split would become permanent.
- * Rather than mangle the corpus, and rather than edit the Postgres original
- * (which stays strictly read-only), the migration converts each run of
- * whitespace into a single hyphen and logs every conversion it performs.
+ * The SQLite schema stores tags space-separated, so a tag containing whitespace
+ * would silently become two tags. Runs of whitespace become a single hyphen,
+ * matching the convention the corpus already uses for multi-word tags
+ * (chrome-devtools-protocol, single-sign-on-v2, aggregate-auth).
  *
- * Case is preserved deliberately. The corpus already keeps macOS, Xcode, APFS,
- * JSON-RPC and TMPDIR exactly as written, so lowercasing the converted tags
- * would make *them* the inconsistent ones. The corpus also already uses
- * hyphenated multi-word tags — chrome-devtools-protocol, single-sign-on-v2,
- * aggregate-auth — so hyphenation follows the convention it set for itself.
- * ("npm link" in fact converts to "npm-link", a tag the corpus already has.)
+ * Case is deliberately PRESERVED: the corpus keeps macOS, Xcode, APFS,
+ * JSON-RPC and TMPDIR, so lowercasing here would make the converted tags the
+ * odd ones out.
  *
- * The verifier imports this same function and applies it to the Postgres side
- * before comparing, so the two sides cannot drift apart. That coupling is the
- * point of this file existing rather than the logic living in the migrator.
+ * Shared by migrate-from-pg.ts and verify-migration.ts, and that sharing is
+ * load-bearing: the verifier must apply the IDENTICAL transform to the Postgres
+ * side, or every converted tag reads as a migration failure.
  */
-export function hyphenateTag(tag: string): string {
-  return tag.trim().replace(/\s+/g, "-");
-}
+export const hyphenateTag = (t: string): string => t.trim().replace(/\s+/g, "-");
