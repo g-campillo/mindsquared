@@ -52,3 +52,19 @@ test("FTS5 operator words survive tokenization as ordinary tokens", () => {
   // 'and' and 'or' are stopwords; 'not' and 'near' are not, and must be quoted.
   expect(matchExpr(tokenize("not near"), "AND")).toBe('"not" AND "near"');
 });
+
+test("does not split a decomposed letter at its own accent", () => {
+  // NFD "ano-with-tilde" is a + n + combining-tilde + o. If the mark counts as a
+  // separator the word splits into "an" (a stopword) and "o" (too short) and
+  // disappears from the query entirely.
+  const nfd = tokenize("año".normalize("NFD"));
+  const nfc = tokenize("año".normalize("NFC"));
+  expect(nfd).toHaveLength(1);
+  expect(nfc).toHaveLength(1);
+  // Both spellings of the same word must yield the same token.
+  expect(nfd[0].normalize("NFC")).toBe(nfc[0].normalize("NFC"));
+});
+
+test("matchExpr refuses an empty token list instead of emitting invalid FTS5", () => {
+  expect(() => matchExpr([], "AND")).toThrow(/empty token list/);
+});

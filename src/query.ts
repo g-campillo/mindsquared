@@ -33,11 +33,19 @@ export const STOPWORDS = new Set(
     .filter(Boolean),
 );
 
-/** Lowercase, split on non-alphanumerics, drop stopwords and 1-char tokens, dedupe. */
+/**
+ * Lowercase, split on non-alphanumerics, drop stopwords and 1-char tokens, dedupe.
+ *
+ * `\p{M}` (combining marks) is in the keep-set, not the separator set. Without
+ * it a decomposed (NFD) letter splits at its own accent: "año" becomes
+ * a + n + ◌̃ + o, tokenizes to nothing at all, and the word silently vanishes
+ * from the query. Same class of bug turns "İstanbul" into "stanbul", because
+ * JS toLowerCase maps U+0130 to i + U+0307.
+ */
 export function tokenize(text: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}\p{M}]+/u)) {
     if (raw.length < 2) continue;
     if (STOPWORDS.has(raw)) continue;
     if (seen.has(raw)) continue;
@@ -49,5 +57,8 @@ export function tokenize(text: string): string[] {
 
 /** Join tokens into an FTS5 MATCH expression, quoting each one. */
 export function matchExpr(tokens: string[], op: "AND" | "OR"): string {
+  if (tokens.length === 0) {
+    throw new Error("matchExpr: empty token list — caller must handle a query with no searchable terms");
+  }
   return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(` ${op} `);
 }
