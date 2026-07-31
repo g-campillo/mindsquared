@@ -204,7 +204,25 @@ function guardTarget(target: string, force: boolean): void {
     throw new Error(`${target} already holds ${count} notes — pass --force to replace it (it will be backed up first)`);
   }
   const backup = `${target}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-  copyFileSync(target, backup);
+  // VACUUM INTO, never copyFileSync. A live `brain mcp` server leaves recent
+  // writes in the -wal sidecar — measured: a 5-note database was 4 KB of .db
+  // against 181 KB of WAL. copyFileSync grabs only the .db, so the "backup"
+  // opens with NO note table at all, and the import then deletes the -wal that
+  // held everything. Reproduced end to end: 5 notes in, 0 notes anywhere after,
+  // and doctor reported ok. The refusal message steers users straight here.
+  const src = new Database(target); // read-write: reading the WAL requires it
+  try {
+    src.exec(`VACUUM INTO '${backup.replace(/'/g, "''")}'`);
+  } finally {
+    src.close();
+  }
+  const saved = (() => {
+    const b = new Database(backup, { readonly: true });
+    try { return (b.query("SELECT count(*) c FROM note").get() as any).c; } finally { b.close(); }
+  })();
+  if (saved !== count) {
+    throw new Error(`refusing to continue: backup holds ${saved} notes but the database holds ${count}`);
+  }
   console.error(`backed up ${count} existing notes -> ${backup}`);
 }
 
@@ -273,26 +291,45 @@ export async function importMarkdownDir(dir: string, opts: ImportOpts = {}): Pro
     .map((f) => parseMarkdown(readFileSync(join(dir, f), "utf8")));
 
   guardTarget(target, opts.force ?? false);
-  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true });
 
-  const db = openDb(target);
-  const ins = db.query(`
-    INSERT INTO note (id,title,body,type,status,project,site,jira,source,tags,
-                      superseded_by,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-  // One transaction: superseded_by is DEFERRABLE INITIALLY DEFERRED, so a note
-  // pointing at a higher id is legal only until COMMIT.
-  db.transaction(() => {
-    for (const n of notes) {
-      ins.run(
-        n.id, n.title, n.body, n.type, n.status,
-        n.project, n.site, n.jira, n.source,
-        joinTags(n.tags), n.superseded_by, n.created_at, n.updated_at,
-      );
-    }
-  })();
-  // Triggers populate the index on insert; prove it rather than assume it.
-  assertSearchable(db, "import --from-markdown");
+  // Build into a staged file and rename on success, mirroring importBundle.
+  // Row-level validation (joinTags, NOT NULL) happens during the inserts BELOW,
+  // so deleting the target first means a single malformed .md file leaves the
+  // user with nothing. Measured: one file missing created_at emptied a live
+  // 2-note database.
+  const staged = `${target}.incoming-${process.pid}`;
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${staged}${suffix}`, { force: true });
+  const db = openDb(staged);
+  try {
+    const ins = db.query(`
+      INSERT INTO note (id,title,body,type,status,project,site,jira,source,tags,
+                        superseded_by,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    // One transaction: superseded_by is DEFERRABLE INITIALLY DEFERRED, so a note
+    // pointing at a higher id is legal only until COMMIT.
+    db.transaction(() => {
+      for (const n of notes) {
+        ins.run(
+          n.id, n.title, n.body, n.type, n.status,
+          n.project, n.site, n.jira, n.source,
+          joinTags(n.tags), n.superseded_by, n.created_at, n.updated_at,
+        );
+      }
+    })();
+    // Triggers populate the index on insert; prove it rather than assume it.
+    assertSearchable(db, "import --from-markdown");
+  } catch (e) {
+    // openDb already put `staged` in WAL mode, so a validation failure here
+    // (bad tags, NOT NULL) leaves -wal/-shm behind too — clean up the whole
+    // staged trio rather than the leftover the guardTarget test checks for.
+    db.close();
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(`${staged}${suffix}`, { force: true });
+    throw e;
+  }
+  const loaded = (db.query("SELECT count(*) c FROM note").get() as any).c;
   db.close(); // checkpoint the WAL, same reason as importBundle
-  return notes.length;
+  // Only now is the existing database replaced.
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true });
+  renameSync(staged, target);
+  return loaded;
 }

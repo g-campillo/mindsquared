@@ -34,7 +34,7 @@ switch (cmd) {
       process.exit(2);
     }
     const k = Number(flag("-k") ?? 8);
-    if (!Number.isFinite(k) || k < 1) {
+    if (!Number.isInteger(k) || k < 1) {
       console.error(`-k must be a positive number, got ${JSON.stringify(flag("-k"))}`);
       process.exit(2);
     }
@@ -84,6 +84,9 @@ switch (cmd) {
       process.exit(1);
     }
     const edited = parseMarkdown(await Bun.file(tmp).text());
+    // Every field parseMarkdown understands is written back. Omitting
+    // status/superseded_by silently discarded edits the user could see in the
+    // file they had just saved.
     updateNote(db, {
       id,
       title: edited.title,
@@ -93,6 +96,8 @@ switch (cmd) {
       site: edited.site,
       jira: edited.jira,
       tags: edited.tags,
+      archive: edited.status === "archived",
+      supersededBy: edited.superseded_by,
     });
     console.error(`updated note ${id}`);
     break;
@@ -165,18 +170,22 @@ switch (cmd) {
       console.log(`fts:     CORRUPT — ${(e as Error).message}`);
       ftsOk = false;
     }
-    if (ftsOk && active > 0) {
-      const canary = db
-        .query("SELECT id, title FROM note WHERE status='active' ORDER BY id LIMIT 1")
-        .get() as any;
-      const token = (String(canary.title).toLowerCase().match(/[a-z]{5,}/g) ?? [])[0];
-      if (token) {
-        const hits = (
-          db.query("SELECT count(*) c FROM note_fts WHERE note_fts MATCH ?").get(`"${token}"`) as any
-        ).c;
-        if (hits === 0) {
-          console.log(`fts:     STALE — searching "${token}" from note ${canary.id} finds nothing`);
-          ftsOk = false;
+    if (ftsOk) {
+      // Not filtered to active, matching assertSearchable: filtering to
+      // status='active' left the canary null on an all-archived corpus and
+      // silently skipped the check. Still guarded by `if (canary)` below for
+      // the genuinely empty database, where no row exists at all.
+      const canary = db.query("SELECT id, title FROM note ORDER BY id LIMIT 1").get() as any;
+      if (canary) {
+        const token = (String(canary.title).toLowerCase().match(/[a-z]{5,}/g) ?? [])[0];
+        if (token) {
+          const hits = (
+            db.query("SELECT count(*) c FROM note_fts WHERE note_fts MATCH ?").get(`"${token}"`) as any
+          ).c;
+          if (hits === 0) {
+            console.log(`fts:     STALE — searching "${token}" from note ${canary.id} finds nothing`);
+            ftsOk = false;
+          }
         }
       }
     }

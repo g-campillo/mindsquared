@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, readdirSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readdirSync, mkdirSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.ts";
@@ -172,6 +172,57 @@ test("import refuses to overwrite a populated database without force", async () 
     const target = join(dir, "live.db");
     await importBundle(bundle.path, { into: target });
     await expect(importBundle(bundle.path, { into: target })).rejects.toThrow(/already holds/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the --force backup survives an un-checkpointed WAL", async () => {
+  // THE test for the Critical. A live `brain mcp` server leaves recent writes
+  // in the -wal sidecar: measured, a 5-note database is 4 KB of .db against
+  // 181 KB of WAL, and a copyFileSync "backup" opens with no note table at
+  // all. The existing backup test could not catch this because it imports
+  // first, which checkpoints — so it only ever exercised the safe state.
+  const dir = tmp();
+  try {
+    const target = join(dir, "live.db");
+    const live = openDb(target); // deliberately LEFT OPEN, WAL un-checkpointed
+    for (let i = 1; i <= 5; i++) saveNote(live, { title: `Note ${i} entellitrak`, body: "content" });
+    expect(statSync(`${target}-wal`).size).toBeGreaterThan(statSync(target).size);
+
+    const bundle = exportBundle(seeded(), join(dir, "b.tar.gz"));
+    await importBundle(bundle.path, { into: target, force: true });
+
+    const backup = readdirSync(dir).find((f) => f.startsWith("live.db.bak-"))!;
+    expect(backup).toBeDefined();
+    const saved = openDb(join(dir, backup));
+    expect((saved.query("SELECT count(*) c FROM note").get() as any).c).toBe(5);
+    live.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed markdown import leaves the existing database intact", async () => {
+  // Validation happens during the inserts, so building straight into the
+  // target meant one malformed .md file emptied a live database.
+  const dir = tmp();
+  try {
+    const target = join(dir, "live.db");
+    const live = openDb(target);
+    saveNote(live, { title: "Existing note", body: "must survive" });
+    live.close();
+
+    const md = join(dir, "md");
+    mkdirSync(md, { recursive: true });
+    writeFileSync(
+      join(md, "0001-broken.md"),
+      `---\nid: 1\ntitle: Broken\ntype: learning\nstatus: active\ntags: []\n---\n\nno timestamps\n`,
+    );
+    await expect(importMarkdownDir(md, { into: target, force: true })).rejects.toThrow();
+
+    expect((openDb(target).query("SELECT count(*) c FROM note").get() as any).c).toBe(1);
+    expect(readdirSync(dir).filter((f) => f.includes(".incoming-"))).toHaveLength(0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

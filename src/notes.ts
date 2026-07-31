@@ -130,7 +130,14 @@ export function recentNotes(db: Database, n: number, filters: Filters = {}): Not
   const params: unknown[] = [];
   if (filters.project) { where.push("project = ?"); params.push(filters.project); }
   if (filters.type) { where.push("type = ?"); params.push(filters.type); }
-  if (filters.tag) { where.push("(' ' || tags || ' ') LIKE ?"); params.push(`% ${filters.tag} %`); }
+  // Escaped exactly as search.ts does. Unescaped, tag "%" returns EVERY note
+  // and "etk_import" also matches "etkXimport" — measured on a real fixture.
+  // This is the same defect fixed in search.ts; it lives here too because the
+  // filter was written twice instead of shared.
+  if (filters.tag) {
+    where.push("(' ' || tags || ' ') LIKE ? ESCAPE '\\'");
+    params.push(`% ${filters.tag.replace(/[%_\\]/g, "\\$&")} %`);
+  }
   const rows = db
     .query(`SELECT * FROM note WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`)
     .all(...(params as any[]), n) as any[];

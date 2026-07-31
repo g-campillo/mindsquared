@@ -105,6 +105,17 @@ test("recentNotes orders by updated_at descending and excludes archived", () => 
   expect(r.some((n) => n.id === archived.id)).toBe(false);
 });
 
+test("a recentNotes tag filter cannot be used as a LIKE wildcard", () => {
+  // Same defect as search.ts had: unescaped, "%" returns every note and
+  // "etk_import" also matches "etkXimport". Measured on this exact fixture.
+  const db = fresh();
+  saveNote(db, { title: "A", body: "x", tags: ["etk_import"] });
+  saveNote(db, { title: "B", body: "x", tags: ["etkXimport"] });
+  saveNote(db, { title: "C", body: "x", tags: ["vpn"] });
+  expect(recentNotes(db, 10, { tag: "etk_import" }).map((n) => n.title)).toEqual(["A"]);
+  expect(recentNotes(db, 10, { tag: "%" })).toHaveLength(0);
+});
+
 test("recentNotes honours a project filter", () => {
   const db = fresh();
   saveNote(db, { title: "A", body: "b", project: "vpn-split" });

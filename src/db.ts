@@ -26,8 +26,12 @@ CREATE TABLE note (
   source        TEXT,
   tags          TEXT NOT NULL DEFAULT '',
   superseded_by INTEGER REFERENCES note(id) DEFERRABLE INITIALLY DEFERRED,
-  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  -- strftime, not datetime(): datetime() yields "2026-07-31 22:35:43" while
+  -- every app write uses toISOString() ("2026-07-31T22:35:43.260Z"). Space
+  -- sorts before "T", so a DEFAULT-written row would sort as permanently
+  -- oldest in every ORDER BY updated_at. One format everywhere.
+  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
 CREATE INDEX note_project_idx ON note(project);
