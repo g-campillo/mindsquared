@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { rowToNote } from "./db.ts";
 import { NOTE_TYPES, type Note, type Filters } from "./types.ts";
+import { search } from "./search.ts";
+import { tokenize } from "./query.ts";
 
 export type SaveInput = {
   title: string;
@@ -173,4 +175,115 @@ export function renderNote(n: Note): string {
     `updated: ${n.updated_at}`,
   ].join(" · ");
   return `# [id ${n.id}] ${n.title}\n${meta}\n\n${n.body}`;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-references
+// ---------------------------------------------------------------------------
+
+/** How this corpus writes references: "[id 41]", "note 48", "notes 15 and 61". */
+export const REF = /(\[id\s+|\bnotes?\s+|\bid\s+)(\d+(?:\s*(?:,|and|&)\s*\d+)*)/gi;
+
+/** Every note id referenced by this text, in order of appearance. */
+export const refIds = (text: string): number[] =>
+  [...text.matchAll(REF)].flatMap((m) => (m[2].match(/\d+/g) ?? []).map(Number));
+
+/**
+ * Notes this one points at, and notes that point at it.
+ *
+ * Inbound is resolved by running refIds over every active body in JS rather
+ * than by a SQL pattern. SQLite has no regex, and at this corpus size reading
+ * every body costs well under a millisecond — which buys exactness the old
+ * Postgres LIKE could not manage: it silently missed the list form, so
+ * "notes 15 and 61" never registered as inbound for 61.
+ */
+export function relatedNotes(
+  db: Database,
+  note: Note,
+  max = 8,
+): { outbound: Note[]; inbound: Note[] } {
+  const wanted = [...new Set(refIds(note.body))]
+    .filter((n) => n !== note.id && Number.isFinite(n))
+    .slice(0, max);
+
+  const outbound = wanted
+    .map((id) => getNote(db, id))
+    .filter((n): n is Note => n !== null && n.status === "active");
+
+  const rows = db
+    .query("SELECT id, body FROM note WHERE status='active' AND id <> ?")
+    .all(note.id) as any[];
+  const inbound = rows
+    .filter((r) => refIds(r.body).includes(note.id))
+    .slice(0, max)
+    .map((r) => getNote(db, Number(r.id))!)
+    .filter(Boolean);
+
+  return { outbound, inbound };
+}
+
+// ---------------------------------------------------------------------------
+// Near-duplicate detection
+// ---------------------------------------------------------------------------
+
+/**
+ * Calibrated against the real 126-note corpus by scripts/calibrate-dup.ts
+ * (2026-07-31): 7,875 pairs scored, and the highest-scoring pair reached only
+ * 0.301 — [36] and [44], two distinct BA-reviewed tickets on related but
+ * different TX HHSC RA config work, not a duplicate. Nothing in the corpus
+ * scores above ~0.3, let alone the ~0.5 checkpoint, so there is no genuine
+ * near-duplicate pair here to calibrate a cut against yet. Per the brief's own
+ * fallback for this case, kept at the provisional default of 0.55 rather than
+ * inventing a number the data doesn't support. Re-run the script and revisit
+ * once real near-duplicate pairs appear as the corpus grows.
+ */
+export const DUP_THRESHOLD = 0.55;
+
+const inter = (a: Set<string>, b: Set<string>) => [...a].filter((x) => b.has(x)).length;
+
+const jaccard = (a: Set<string>, b: Set<string>) => {
+  const u = new Set([...a, ...b]).size;
+  return u === 0 ? 0 : inter(a, b) / u;
+};
+
+/** |A∩B| / min(|A|,|B|) — a subset scores 1, which Jaccard would not. */
+const containment = (a: Set<string>, b: Set<string>) => {
+  const m = Math.min(a.size, b.size);
+  return m === 0 ? 0 : inter(a, b) / m;
+};
+
+/**
+ * Bounded [0,1] similarity between two notes.
+ *
+ * bm25 is deliberately not used here: its scores are unbounded and relative to
+ * the corpus, so any threshold picked against them drifts as the corpus grows.
+ *
+ * Titles use Jaccard because two titles should be about equally specific.
+ * Bodies use containment because "same finding, with more detail" is a superset
+ * — precisely the case where "append to note N instead?" is the right prompt,
+ * and precisely where Jaccard would score lowest.
+ */
+export function dupScore(
+  newTitle: string,
+  newBody: string,
+  oldTitle: string,
+  oldBody: string,
+): number {
+  const t = jaccard(new Set(tokenize(newTitle)), new Set(tokenize(oldTitle)));
+  const b = containment(new Set(tokenize(newBody)), new Set(tokenize(oldBody)));
+  return 0.6 * t + 0.4 * b;
+}
+
+/** FTS narrows to 10 candidates; exact token overlap decides among them. */
+export function nearDuplicate(
+  db: Database,
+  title: string,
+  body: string,
+): { note: Note; score: number } | null {
+  let best: { note: Note; score: number } | null = null;
+  for (const hit of search(db, title, 10).hits) {
+    const score = dupScore(title, body, hit.note.title, hit.note.body);
+    if (!best || score > best.score) best = { note: hit.note, score };
+  }
+  return best && best.score >= DUP_THRESHOLD ? best : null;
 }
