@@ -59,13 +59,13 @@ export function roundTrip(path: string) {
   return restored;
 }
 
-async function connect(path: string, writable = true) {
+export async function connect(path: string, writable = true) {
   const client = new Client({ name: "storage", version: "1" });
   await client.connect(new StdioClientTransport({ command: binary, args: writable ? ["--write", path] : [path] }));
   return client;
 }
 
-async function call(client: Client, name: string, args: Record<string, unknown>, ok = true) {
+export async function call(client: Client, name: string, args: Record<string, unknown>, ok = true) {
   const result = await client.callTool({ name, arguments: args });
   const text = (result.content as { text: string }[])[0].text;
   assert.equal(!result.isError, ok, `${name}: ${text}`);
@@ -94,7 +94,7 @@ export async function verifyWrites(dir: string) {
     try {
       const reader = await connect(target, false);
       clients.push(reader);
-      assert.deepEqual((await reader.listTools()).tools.map(t => t.name).sort(), ["brain_get", "brain_search"]);
+      assert.deepEqual((await reader.listTools()).tools.map(t => t.name).sort(), ["brain_context", "brain_get", "brain_search"]);
       assert.equal((await call(reader, "brain_get", { id: 9, detail: "full" })).body, first.body);
       assert.equal((await call(reader, "brain_get", { id: 9 })).supersededBy, 10);
       const a = await connect(target);
