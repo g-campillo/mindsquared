@@ -1,0 +1,183 @@
+namespace brain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fact {
+    pub kind: str
+    pub text: str
+    pub source: Option<str>
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Target {
+    pub id: i64
+    pub expected_revision: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Save {
+    pub operation_id: str
+    pub title: str
+    pub summary: str
+    pub body: str = ""
+    pub r#type: str = "session-summary"
+    pub project: Option<str>
+    pub site: Option<str>
+    pub jira: Option<str>
+    pub source: Option<str>
+    pub tags: Vec<str> = []
+    pub facts: Vec<Fact> = []
+    pub depends_on: Vec<i64> = []
+    pub supersedes: Option<Target>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Update {
+    pub operation_id: str
+    pub id: i64
+    pub expected_revision: i64
+    pub append: Option<str>
+    pub title: Option<str>
+    pub summary: Option<str>
+    pub facts: Option<Vec<Fact>>
+    pub depends_on: Option<Vec<i64>>
+    pub verify: bool = false
+    pub archive: bool = false
+    pub restore_revision: Option<i64>
+}
+
+priv fn require(ok: bool, message: str) fails { QueryError } {
+    if !ok { fail QueryError { message: message.clone() } }
+}
+
+// FTS5 reads its external content from a nested SQLite statement. Keep
+// json_each out of that view: macOS SQLite can fail to resolve the module there.
+priv fn project_facts(facts: Vec<Fact>) -> str fails { QueryError } {
+    let text = ""
+    for fact in facts {
+        require(!fact.kind.trim().is_empty() && !fact.text.trim().is_empty(), "Facts require kind and text")?
+        text.push(fact.text)
+        text.push("\n")
+    }
+    text
+}
+
+priv fn check_dependencies(db: Database, id: str, links: Vec<i64>)
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let invalid = scalar(db, """
+        SELECT 1 FROM json_each(?1) d LEFT JOIN note n ON n.id=d.value
+        GROUP BY d.value HAVING n.id IS NULL OR n.id=CAST(?2 AS INTEGER) OR count(*)>1 LIMIT 1
+    """, [std.json.encode(links), id.clone()])?
+    require(invalid.is_empty(), "Dependency must exist, be distinct and refer to another note")?
+}
+
+priv fn save(db: Database, args: Save, request: str) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    require(!args.title.trim().is_empty() && !args.summary.trim().is_empty(), "Title and summary are required")?
+    require(TYPES.split(" ").contains(args.r#type), "Unknown note type")?
+    for tag in args.tags {
+        require(!tag.is_empty(), "Empty tag")?
+        for c in tag.chars() {
+            require(!std.text.is_whitespace(c), "Tags cannot contain whitespace")?
+        }
+    }
+    check_dependencies(db, "", args.depends_on)?
+    let projection = project_facts(args.facts)?
+    let id = scalar(db, """
+        INSERT INTO note(title,summary,body,type,project,site,jira,source,tags,facts,fact_text,dependencies)
+        VALUES(?1->>'title',?1->>'summary',?1->>'body',?1->>'type',?1->>'project',?1->>'site',
+               ?1->>'jira',?1->>'source',?2,?1->'facts',?3,?1->'dependsOn')
+        RETURNING id
+    """, [request.clone(), std.text.join(args.tags, " "), projection])?
+    if args.supersedes is .Some(old) {
+        let changed = scalar(db, """
+            UPDATE note SET status='archived',superseded_by=?1,revision=revision+1,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id=?2 AND revision=?3 AND status='active' AND id<>?1 RETURNING id
+        """, [id.clone(), "${old.id}", "${old.expected_revision}"])?
+        require(!changed.is_empty(), "Superseded note missing, archived or stale; fetch its latest revision")?
+    }
+    id
+}
+
+priv fn update(db: Database, args: Update, request: str) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let id = "${args.id}"
+    let edit = args.append.is_some() || args.title.is_some() || args.summary.is_some() ||
+               args.facts.is_some() || args.depends_on.is_some()
+    if args.restore_revision is .Some(rev) {
+        require(!edit && !args.archive && !args.verify, "Restore must be a separate operation")?
+        // A restore always creates a new revision. It cannot revive superseded advice.
+        let changed = scalar(db, """
+            UPDATE note AS n SET (title,body,summary,facts,fact_text,dependencies,status)=
+                (SELECT title,body,summary,facts,fact_text,dependencies,status FROM revision WHERE id=?1 AND revision=?3),
+                verified_at=NULL,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE n.id=?1 AND n.revision=?2 AND n.superseded_by IS NULL
+              AND EXISTS(SELECT 1 FROM revision WHERE id=?1 AND revision=?3)
+            RETURNING id
+        """, [id.clone(), "${args.expected_revision}", "$rev"])?
+        require(!changed.is_empty(), "Missing, stale or superseded revision; fetch the latest note")?
+        return id
+    }
+    require(edit || args.archive || args.verify, "Supply an edit, verify, archive or restoreRevision")?
+    require(!args.archive || (!edit && !args.verify), "Archive must be a separate operation")?
+    if args.append is .Some(value) { require(!value.trim().is_empty(), "Empty append")? }
+    if args.title is .Some(value) { require(!value.trim().is_empty(), "Empty title")? }
+    if args.summary is .Some(value) { require(!value.trim().is_empty(), "Empty summary")? }
+    if args.depends_on is .Some(links) { check_dependencies(db, id, links)? }
+    let projection = if args.facts is .Some(facts) { project_facts(facts)? } else { "" }
+    let changed = scalar(db, """
+        UPDATE note SET
+            revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+            verified_at=CASE WHEN ?1->>'verify' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END,
+            status=CASE WHEN ?1->>'archive' THEN 'archived' ELSE status END,
+            title=coalesce(?1->>'title',title),summary=coalesce(?1->>'summary',summary),
+            body=CASE WHEN ?1->>'append' IS NULL THEN body
+                      ELSE body || CASE WHEN body='' THEN '' ELSE char(10,10) END || (?1->>'append') END,
+            facts=coalesce(?1->>'facts',facts),
+            fact_text=CASE WHEN ?1->>'facts' IS NULL THEN fact_text ELSE ?2 END,
+            dependencies=coalesce(?1->>'dependsOn',dependencies)
+        WHERE id=(?1->>'id') AND revision=(?1->>'expectedRevision') AND status='active'
+        RETURNING id
+    """, [request.clone(), projection])?
+    require(!changed.is_empty(), "Note missing, archived or stale; fetch its latest revision")?
+    id
+}
+
+// The operation receipt, FTS updates, revisions and any replacement are one commit.
+pub enum Mutation { Save(Save), Update(Update) }
+
+pub fn write(db: Database, mutation: Mutation) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let (key, request) = match mutation {
+        .Save(args) => (args.operation_id.clone(), std.json.encode(args)),
+        .Update(args) => (args.operation_id.clone(), std.json.encode(args)),
+    }
+    require(!key.trim().is_empty() && std.text.char_count(key) <= 128, "Supply an operationId of 1 to 128 characters")?
+    // Compare retries without persisting a second copy of every submitted body.
+    let fingerprint = std.enc.hex_str(std.crypto.sha256(request))
+    script(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = SQLite.exec(db, c"ROLLBACK") }
+    let receipt = scalar(db, """
+        SELECT CASE WHEN fingerprint=?2 THEN result ELSE 'conflict' END FROM operation WHERE operation_id=?1
+    """, [key.clone(), fingerprint.clone()])?
+    require(receipt != "conflict", "operationId already used with different arguments")?
+    if !receipt.is_empty() {
+        script(db, "COMMIT")?
+        return receipt
+    }
+    let id = match mutation {
+        .Save(args) => save(db, args, request)?,
+        .Update(args) => update(db, args, request)?,
+    }
+    let result = scalar(db, """
+        INSERT INTO operation(operation_id,fingerprint,result)
+        SELECT ?1,?2,json_object('id',id,'revision',revision,'status',status) FROM note WHERE id=?3
+        RETURNING result
+    """, [key, fingerprint, id])?
+    require(!result.is_empty(), "Failed to record operation")?
+    script(db, "COMMIT")?
+    result
+}

@@ -3,8 +3,10 @@
 ## Milestone 1: read-only search
 
 The preview implements `brain_search` over MCP stdio. It requires an explicit
-path to a trusted schema-v1 snapshot. It has no default database, write tools,
-installer or migrations. The installed Bun service continues to own writes.
+path to a trusted database and opens it read-only by default. Schema v1
+supports search only. [Milestone 2](#milestone-2-storage-and-safe-writes)
+adds a separate v4 store with opt-in writes. The installed Bun service
+continues to own the live database.
 
 ### Reproduce the comparison
 
@@ -19,11 +21,15 @@ bun run v4:verify
 bun run v4:verify --corpus
 ```
 
-The first verification uses synthetic data only. `--corpus` also opens
+The first verification uses synthetic data only. It tests search parity,
+WAL snapshots, failed migrations, conflicting writes from two processes,
+retries, revision recovery, relationships, index updates and corrupt backups.
+`--corpus` also opens
 `BRAIN_DB` (or the usual Brain path) read-only and uses `VACUUM INTO` to
-capture committed changes, including those in the WAL. Both implementations
-read the same private temporary snapshot. The harness removes it on exit
-through `finally`. Keep snapshots out of version control.
+capture committed changes. It migrates, backs up and restores the snapshot,
+compares every legacy field (including nulls and verbatim bodies), and compares
+v3 searches against the restored v4 store. The harness removes its temporary
+directory in `finally`. Keep snapshots out of version control.
 
 For Blood changes, run `blood check`, `blood test` and `blood lint` in
 `v4/` before rebuilding. Run one Blood command at a time: concurrent commands
@@ -48,8 +54,8 @@ characters. The default is eight results.
 
 Blood handles protocol, validation, query construction, ranking and rendering.
 `v4/sqlite.c` handles C pointers and buffer ownership for system SQLite.
-This keeps FTS5, the existing tokenizer, and the option to use `VACUUM INTO`
-for backups. The compiler and first-party dependencies are pinned; the host
+This keeps FTS5, the existing tokenizer, and SQLite's online backup API.
+The compiler and first-party dependencies are pinned; the host
 provides SQLite. Blood is pre-alpha. Re-run the comparison on toolchain or
 OS upgrades.
 
@@ -69,40 +75,106 @@ Rare case mappings and single supplementary-plane characters can differ.
 The historical queries measure compatibility. Some expected IDs document
 retired procedures. A matching ID alone cannot establish present-day accuracy.
 
+## Milestone 2: storage and safe writes
+
+### Create a separate store
+
+Use trusted local paths in a private directory. `migrate` accepts a v3
+SQLite file (schema 1), including `notes.db` from an unpacked v3 export.
+It opens the source read-only and uses SQLite's backup API to include
+committed WAL changes. The installed MCP registration stays unchanged.
+
+```sh
+v4/brain-preview migrate /path/to/notes.db /path/to/preview.db
+v4/brain-preview /path/to/preview.db
+```
+
+The second command starts a read-only MCP server on stdio. To test mutations,
+start it with `--write /path/to/preview.db` instead. Only migrated files
+with schema 2 and the Brain application ID support writes. Writers use WAL,
+foreign keys and a five-second busy timeout.
+
+```sh
+v4/brain-preview backup /path/to/preview.db /path/to/backup.db
+v4/brain-preview restore /path/to/backup.db /path/to/recovered.db
+```
+
+Both commands produce a self-contained SQLite file with schema and application
+IDs inside it. The preview never overwrites a destination. It checks SQLite
+integrity, references, history continuity, the fact projection and FTS5
+against external content on a private sibling file before publishing it via
+a hard link. Use a local filesystem supporting hard links. A failed check
+leaves the destination unpublished. A restore includes the operation receipts.
+There is no synchronization between the v3 and v4 stores.
+
+### Write and read through MCP
+
+`brain_save` accepts a title, summary, optional ordered facts and optional
+verbatim `body`. Facts carry `kind`, `text` and optional `source`. The list
+order is significant for procedures. `dependsOn` references existing IDs.
+Example tool arguments:
+
+```json
+{
+  "operationId": "vpn-fix-1",
+  "title": "VPN routing fails after reconnect",
+  "summary": "Refresh the stale route after reconnecting.",
+  "type": "troubleshooting",
+  "facts": [
+    {"kind": "symptom", "text": "The VPN connects but the internal host is unreachable."},
+    {"kind": "verification", "text": "Confirm the host uses the VPN interface."}
+  ]
+}
+```
+
+`brain_get` accepts `id`, optional `revision` and `detail`:
+
+- `summary` (default): identity, scope, revision, summary, verification and
+  dependencies. Imported notes start with a null summary and retain their body.
+- `facts`: adds the ordered facts.
+- `full`: includes evidence, facts, dates and metadata.
+
+Historical reads include current status, `currentRevision` and `supersededBy`
+so an agent can spot stale advice. The record tools return JSON in MCP text.
+
+`brain_update` requires `id`, `expectedRevision` and `operationId`. It can
+replace title, summary, facts or dependencies and append verbatim evidence.
+Edits clear verification unless `verify: true` explicitly confirms the new
+content. `archive: true` and `restoreRevision: N` are separate operations.
+Restoring a prior revision creates a new current revision. Superseded notes
+cannot be revived this way.
+
+```json
+{"operationId":"vpn-check-1","id":42,"expectedRevision":1,"append":"Checked after reconnect.","verify":true}
+```
+
+Use a fresh operation ID for each intended change. Repeat the same ID and
+arguments after a transport failure to retrieve the original result. A reused
+ID with different arguments fails. On a stale revision, fetch the latest note
+and reconcile before retrying. To replace contradictory advice, supply
+`"supersedes":{"id":42,"expectedRevision":2}` to `brain_save`. The new note,
+archive, replacement link, search index and receipt commit together or roll
+back together.
+
+### Storage model and limits
+
+`note` stores the current revision. A trigger copies it to `history` only
+when it changes. The `revision` view combines both. No hard deletes are
+allowed. The `fact` and `relation` views expose ordered facts, dependencies
+and supersession. A search projection combines summary, fact text and original
+evidence. The index retains archived rows for ranking compatibility; search
+filters them out. Receipts keep a request fingerprint and the original result.
+
+History grows with edits. The preview does not infer summaries or dependencies
+from old prose. It does not yet support v3 near-duplicate prompts, all metadata
+edits, recent/overview tools, or Markdown and tar imports. Keep v3 available
+for legacy transfers.
+
 ## Proposed next milestones
-
-### 2. Lossless storage and safe writes
-
-Build a **separate** v4 database from a consistent snapshot. Preserve stable
-IDs, timestamps, projects, tags, status, references, source, and the complete
-original body as the first revision. Never reuse an ID. Validate the import
-before enabling writes: compare every field, record count, archive link and
-body byte sequence; run SQLite and external-content FTS integrity checks;
-restore a backup into another empty directory and repeat the checks.
-
-| Record | Responsibility |
-| --- | --- |
-| Memory | ID, title, type, scope, status, current revision and verification time |
-| Revision | Immutable content and metadata, source and creation time |
-| Fact | Revision, stable order, kind, verbatim text and optional provenance |
-| Relation | Typed edges, including `supersedes` and `depends_on` |
-| Search index | Rebuildable FTS5 projection of active content |
-
-New writes accept a brief finding and optional ordered facts. For a fix,
-these might be symptom, cause, command, verification and rollback. Keep code
-and exact errors verbatim. Allow unstructured evidence. Agents supply summaries
-at write time. Never require an inference service. Preserve legacy Markdown
-as evidence, and make Markdown generation an explicit export option. Back up
-the SQLite snapshot and manifest once per bundle. Keep legacy import support.
-
-Use SQLite-assigned IDs, write transactions and expected revisions. A retry
-with the same operation ID must return the original outcome. Save the new
-revision, update the search projection and link superseded records atomically.
-Test concurrent appends, stale edits, retries, failed transactions and rollback.
 
 ### 3. Retrieve only the needed detail
 
-Add `brain_get` with summary, selected facts and full evidence. Until a record
+Extend `brain_get` to select individual facts and bound excerpts. Until a record
 has reviewed facts, expose the original text and clearly label any excerpt.
 Use headings as boundaries only outside fenced code. Preserve references and
 warn about supersession even in the shortest response. Expose verification
