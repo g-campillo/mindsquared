@@ -4,9 +4,10 @@ Persistent knowledge base for Claude Code. One binary, one SQLite file, no
 services and no local models.
 
 The [Blood v4 preview](docs/brain-v4.md) runs alongside this version. It
-supports project-aware task context, bounded excerpts, structured notes,
-revision history and opt-in writes on a separate migrated database. The
-commands below still use v3.
+supports all six MCP tool names plus `brain_context` on a separate migrated
+database. It uses revision-checked writes, structured facts and bounded
+excerpts. See [preview commands and cutover checks](docs/brain-v4.md#milestone-4-readiness)
+for the v4 interface. The commands below still use v3.
 
 ## Install
 

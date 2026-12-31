@@ -80,6 +80,15 @@ pub fn validate_store(db: Database, check_index: bool) needs { SQLite, std.mem.A
     if scalar(db, "SELECT application_id=0x42524E34 FROM pragma_application_id", [])? != "1" {
         fail QueryError { message: "Missing Brain v4 application ID" }
     }
+    // A missing trigger can leave a healthy index and revision history until
+    // the next write. Refuse that store before advertising tools.
+    if scalar(db, """
+        SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
+            (tbl_name='note' AND name IN ('note_no_delete','note_before_update','note_insert','note_update'))
+            OR (tbl_name='history' AND name IN ('immutable_update','immutable_delete')))
+    """, [])? != "6" {
+        fail QueryError { message: "Missing revision or index trigger" }
+    }
     if scalar(db, "PRAGMA integrity_check", [])? != "ok" ||
        scalar(db, "SELECT 1 FROM pragma_foreign_key_check LIMIT 1", [])? != "" {
         fail QueryError { message: "SQLite integrity check failed" }

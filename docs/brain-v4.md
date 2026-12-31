@@ -6,8 +6,9 @@ The preview implements `brain_search` over MCP stdio. It requires an explicit
 path to a trusted database and opens it read-only by default. Schema v1
 supports search only. [Milestone 2](#milestone-2-storage-and-safe-writes)
 adds a separate v4 store with opt-in writes. [Milestone 3](#milestone-3-task-context)
-adds project-aware retrieval on that store. The installed Bun service
-continues to own the live database.
+adds project-aware retrieval on that store. [Milestone 4](#milestone-4-readiness)
+covers duplicate handling, client checks and migration rehearsal. The installed
+Bun service continues to own the live database.
 
 ### Reproduce the comparison
 
@@ -140,7 +141,10 @@ Historical reads include current status, `currentRevision` and `supersededBy`
 so an agent can spot stale advice. The record tools return JSON in MCP text.
 
 `brain_update` requires `id`, `expectedRevision` and `operationId`. It can
-replace title, summary, facts or dependencies and append verbatim evidence.
+replace title, summary, facts, dependencies, body, type, project, site, Jira
+and tags. `append` adds verbatim evidence after any body replacement.
+Review the summary and facts when replacing evidence. Omitted fields stay
+unchanged. To clear the tags, send `tags: []`.
 Edits clear verification unless `verify: true` explicitly confirms the new
 content. `archive: true` and `restoreRevision: N` are separate operations.
 Restoring a prior revision creates a new current revision. Superseded notes
@@ -156,7 +160,9 @@ ID with different arguments fails. On a stale revision, fetch the latest note
 and reconcile before retrying. To replace contradictory advice, supply
 `"supersedes":{"id":42,"expectedRevision":2}` to `brain_save`. The new note,
 archive, replacement link, search index and receipt commit together or roll
-back together.
+back together. If the replacement already exists, use `brain_update` on
+the old note with `archive: true` and `supersededBy` set to the replacement
+ID. It must be a different active note.
 
 ### Storage model and limits
 
@@ -168,9 +174,7 @@ evidence. The index retains archived rows for ranking compatibility; search
 filters them out. Receipts keep a request fingerprint and the original result.
 
 History grows with edits. The preview does not infer summaries or dependencies
-from old prose. It does not yet support v3 near-duplicate prompts, all metadata
-edits, recent/overview tools, or Markdown and tar imports. Keep v3 available
-for legacy transfers.
+from old prose. Keep v3 available for legacy transfers.
 
 ## Milestone 3: task context
 
@@ -249,24 +253,114 @@ unknown topics, recent work, fact selection, response limits and sections.
 Three synthetic runbook tasks require specific answers. They compare one
 context call with v3 search plus a fetch of the correct result. To count
 their response tokens locally with `o200k_base`, use `bun run v4:verify --tokens`
-(`uv` downloads `tiktoken` and its vocabulary on first use). Only synthetic
-data goes to the optional counter.
+(`uv` downloads `tiktoken` and its vocabulary on first use). With `--corpus`
+as well, the rehearsal passes local response text to a second counter on
+stdin using `uv --offline`. It prints only aggregate counts.
 
 With `--corpus`, historical context metrics are reported separately from
 the search parity gate. The historical labels measure retrieval. Check the
 age and applicability of advice separately.
 
-## Proposed milestone 4: quality and cutover
+## Milestone 4: readiness
 
-Keep the original compatibility suite. Add reviewed cases for current setup,
-obsolete advice, project ambiguity, recent work, unknown topics and multi-step
-fixes. Measure whether the answer contains the necessary facts, how often
-stale guidance leaks through, calls per task and total response tokens. Aim
-for at least 50% fewer tokens on representative tasks with no loss of required
-facts. A smaller search response alone does not satisfy that target.
+### Listings and duplicate handling
 
-Before switching clients, exercise all existing MCP operations, backup and
-restore, and concurrent agents. Pause writes for a final fresh migration,
-verify it, and keep the original binary and DB together. Require explicit
-approval for cutover. If v4 has accepted writes, reconcile those changes
-before restoring v3 service.
+`brain_recent` lists up to `n` active records (1–50, default 10), newest
+edit first, then descending ID. Filter by `project`, `site`, `type` or a
+single literal `tag`. `brain_overview` returns counts by type and project,
+active and archived totals, missing summaries, records due for review and
+the ten latest active records. Both accept `structured: true`.
+
+`brain_save` checks the operation receipt first. Inside the same writer
+transaction it then looks for active duplicates in the same project and
+site, excluding the note explicitly being replaced. Identical content and
+identical bodies of at least 80 characters get a separate check. For up to
+12 FTS candidates from the title, the score is 60% title word Jaccard
+similarity plus 40% word containment across summary, facts and body. A
+score of at least 0.55 with some overlapping evidence prompts review. These
+are provisional thresholds; paraphrases and common boilerplate can fool them.
+
+A duplicate error includes the ID and revision. Inspect it, then update it,
+supersede it, or resubmit with `force: true` for a genuinely separate finding.
+Refusals leave no receipt. Existing Phase 2 and 3 receipts still replay.
+
+### Preview CLI
+
+Use an explicit migrated database path for each command:
+
+```sh
+v4/brain-preview doctor /path/to/preview.db
+v4/brain-preview overview /path/to/preview.db
+v4/brain-preview recent /path/to/preview.db 5
+v4/brain-preview search /path/to/preview.db -q "vpn routing" -k 3
+v4/brain-preview get /path/to/preview.db 42 facts
+v4/brain-preview review /path/to/preview.db
+v4/brain-preview edit /path/to/preview.db < update.json
+```
+
+`doctor` runs database, trigger presence, history, relationship, fact and
+FTS integrity checks on an in-memory copy. Allow RAM for the whole store.
+`search` prints text and exits nonzero on a miss. Other reads return JSON.
+CLI `get` defaults to `full`; MCP defaults to `summary`. `edit` takes one
+`brain_update` JSON object on stdin (8 MiB maximum) and writes a revision.
+`mcp DB` is an alias for the default read-only server. Use `--write DB`
+to expose the two mutation tools.
+
+`review` returns 25 active notes at a time with missing summaries or old
+evidence. Pass the last ID as the next argument to continue. Inspect each
+body and referenced records before drafting facts. Cite the source of each
+step, retain the original body and use the returned revision for updates.
+Mark verified only after checking the procedure. Make replacements explicit:
+age alone cannot tell whether a runbook is retired. Review edits on a copy
+before applying any approved changes to a final migration.
+
+### Verification
+
+```sh
+bun run v4:verify --clients
+bun run v4:verify --corpus --tokens
+```
+
+`--clients` uses temporary homes, a synthetic store and the installed Claude
+Code and OpenCode CLIs. It checks MCP connection status with writable tools
+enabled. The OpenCode check runs a password-protected loopback server until
+discovery completes, then stops it. The SDK suite calls all seven tools.
+Client connection checks make no model requests. They cannot establish which
+tool an agent will choose or how each client renders `structuredContent`.
+
+After the historical parity gate, `--corpus` creates a separate disposable
+backup for four questions about the installed v3 service. It checks the
+first project-scoped result before and after adding reviewed facts to one
+architecture note and redirecting the two retired setup labels. Required
+phrases come from the repository. The test checks that the old IDs disappear
+from the default results and that the original evidence survives. It fails
+if the labels need review. The token comparison gives v3 the correct note
+after search and uses `k: 1` for v4. These four tasks share one curated
+record. Measure more projects and full multi-step tasks before treating a
+50% reduction in response tokens as representative.
+
+### Cutover and rollback checklist
+
+1. Keep v3 running during rehearsals. Test each agent with a separate preview
+   registration, including its handling of `operationId`, `expectedRevision`,
+   summary-first reads and duplicate errors. Keep text results as the default.
+   The preview leaves registration to the client. It does not implement
+   `install`, `$EDITOR` sessions, Markdown or tar transfers, or v3's inferred
+   inbound links. Use SQLite `backup` and `restore` for v4 transfers.
+2. Obtain approval before switching clients. Record existing registrations,
+   preserve the v3 binary, pause all writers and keep an independent v3
+   backup. Repeat `--corpus` on the paused source. Run `migrate SOURCE NEW_DB`
+   into a new private path. Check `doctor`, counts and sample IDs. Run
+   `backup NEW_DB BASELINE` and `restore BASELINE CHECK_DB`, then `doctor`
+   on the restored file. Retain the baseline for reconciliation.
+3. Switch one client to read-only v4 and check search, context, get, recent
+   and overview. Retire v3 writers before enabling v4 writes. Keep the two
+   databases separate. If a check fails before writes, stop v4 and restore
+   the previous registrations and binary with the paused v3 store.
+4. After any v4 write, pause clients and back up v4 before rolling back.
+   Compare IDs, revisions, archives and receipts against the baseline.
+   Reconcile changed evidence and new records into a separate v3 copy,
+   preserving IDs and replacement links. Retain v4 for facts and history
+   that v3 cannot represent. Verify counts, searches and `brain doctor`
+   on the reconciled copy before authorizing a switch back. This step is
+   manual; never point a v3 writer at the v4 database.

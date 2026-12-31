@@ -24,14 +24,42 @@ int brain_exec(sqlite3 *db, const char *sql) {
     return sqlite3_exec(db, sql, NULL, NULL, NULL);
 }
 
+static int copy_database(sqlite3 *src, sqlite3 *dest) {
+    sqlite3_backup *copy = sqlite3_backup_init(dest, "main", src, "main");
+    if (!copy) return 0;
+    int rc = sqlite3_backup_step(copy, -1);
+    int done = sqlite3_backup_finish(copy);
+    return rc == SQLITE_DONE && done == SQLITE_OK;
+}
+
+// FTS5's rank=1 integrity check needs a writable connection. Keep doctor
+// independent of permissions on the original file and its parent directory.
+sqlite3 *brain_clone(sqlite3 *src) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK || !copy_database(src, db)) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    return db;
+}
+
 // A private sibling file allows atomic, no-replace publication after validation.
 typedef struct {
     sqlite3 *db;
     char *path;
 } Stage;
 
+static const char *const sidecars[] = {"-wal", "-shm", "-journal", NULL};
+
 void brain_discard(Stage *stage) {
     if (stage->db) sqlite3_close_v2(stage->db);
+    // Switching a WAL snapshot to DELETE can leave the stage's -shm behind
+    // on macOS. Only clean up files named for our private mkstemp path.
+    for (size_t i = 0; sidecars[i]; i++) {
+        char *path = sqlite3_mprintf("%s%s", stage->path, sidecars[i]);
+        if (path) unlink(path);
+        sqlite3_free(path);
+    }
     unlink(stage->path);
     sqlite3_free(stage->path);
     free(stage);
@@ -50,11 +78,7 @@ Stage *brain_stage(sqlite3 *src, const char *dest) {
     close(fd);
     stage->db = brain_open(stage->path, 1);
     if (!stage->db) goto fail;
-    sqlite3_backup *copy = sqlite3_backup_init(stage->db, "main", src, "main");
-    if (!copy) goto fail;
-    int rc = sqlite3_backup_step(copy, -1);
-    int done = sqlite3_backup_finish(copy);
-    if (rc != SQLITE_DONE || done != SQLITE_OK ||
+    if (!copy_database(src, stage->db) ||
         brain_exec(stage->db, "PRAGMA journal_mode=DELETE") != SQLITE_OK) goto fail;
     return stage;
 fail:
@@ -67,9 +91,8 @@ sqlite3 *brain_stage_db(Stage *stage) { return stage->db; }
 int brain_publish(Stage *stage, const char *dest) {
     if (sqlite3_close(stage->db) != SQLITE_OK) return -1;
     stage->db = NULL;
-    const char *suffix[] = {"-wal", "-shm", "-journal"};
-    for (size_t i = 0; i < sizeof(suffix)/sizeof(*suffix); i++) {
-        char *path = sqlite3_mprintf("%s%s", dest, suffix[i]);
+    for (size_t i = 0; sidecars[i]; i++) {
+        char *path = sqlite3_mprintf("%s%s", dest, sidecars[i]);
         if (!path) return -1;
         int absent = access(path, F_OK) == -1 && errno == ENOENT;
         sqlite3_free(path);
