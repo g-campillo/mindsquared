@@ -5,6 +5,8 @@
   "scripts": {
     "test": "bun test",
     "eval": "bun run eval/run.ts",
+    "v4:build": "cd v4 && blood build -o brain-preview",
+    "v4:verify": "bun run v4/verify.ts",
     "build": "bun build --compile --minify src/main.ts --outfile brain"
   },
   "dependencies": {

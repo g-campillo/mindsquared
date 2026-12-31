@@ -1,0 +1,15 @@
+Package {
+    name: "brain"
+    entry: "brain.main"
+    toolchain: "0.0.28"
+    caps: [.Stdio, .Env]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["brain_*", "sqlite3_close", "sqlite3_step", "sqlite3_finalize", "sqlite3_column_int64", "sqlite3_column_bytes"]
+        common: Link { c_sources: ["sqlite.c"], libs: ["sqlite3"] }
+    }
+}

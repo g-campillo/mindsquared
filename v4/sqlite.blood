@@ -1,0 +1,48 @@
+namespace brain
+
+@repr(transparent)
+pub struct Database { priv raw: u64 }
+
+@repr(transparent)
+pub struct Statement { priv raw: u64 }
+
+pub extern service SQLite {
+    fn open(path: std.ffi.CStr) -> Option<Database> = "brain_open"
+    fn close(db: Database) -> i32 = "sqlite3_close"
+    fn prepare(db: Database, sql: std.ffi.CStr) -> Option<Statement> = "brain_prepare"
+    fn bind(stmt: Statement, index: i32, value: std.ffi.CStr) -> i32 = "brain_bind"
+    fn step(stmt: Statement) -> i32 = "sqlite3_step"
+    fn finalize(stmt: Statement) -> i32 = "sqlite3_finalize"
+    fn integer(stmt: Statement, column: i32) -> i64 = "sqlite3_column_int64"
+    fn size(stmt: Statement, column: i32) -> i32 = "sqlite3_column_bytes"
+    fn copy_text(stmt: Statement, column: i32, mut out: [u8]) -> i32 = "brain_copy"
+}
+
+pub struct QueryError { pub message: str }
+
+pub fn has_supported_schema(db: Database) -> bool needs { SQLite } {
+    let .Some(stmt) = SQLite.prepare(db, c"PRAGMA user_version") else { return false }
+    defer { let _ = SQLite.finalize(stmt) }
+    SQLite.step(stmt) == 100 && SQLite.integer(stmt, 0) == 1
+}
+
+pub fn bind_text(stmt: Statement, index: i32, value: str) needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let text = std.ffi.CStr.from_str(value) catch {
+        std.Malformed { .. } => fail QueryError { message: "Filter contains NUL" }
+    }
+    if SQLite.bind(stmt, index, text) != 0 {
+        fail QueryError { message: "Could not bind search parameter" }
+    }
+}
+
+pub fn column_text(stmt: Statement, column: i32) -> str needs { SQLite } fails { QueryError } {
+    let size = SQLite.size(stmt, column).to_u64()
+    if size == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    if SQLite.copy_text(stmt, column, mut bytes.view_of_mut()) != 0 {
+        fail QueryError { message: "Could not read search result" }
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail QueryError { message: "Invalid UTF-8 in search result" }
+    }
+}

@@ -1,0 +1,98 @@
+namespace brain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SearchArgs {
+    pub query: str
+    pub k: u64 = 8
+    pub project: str = ""
+    pub site: str = ""
+    pub tag: str = ""
+    pub r#type: Option<str>
+    pub compact: bool = false
+}
+
+test "default search parameters" {
+    let args = std.json.decode<SearchArgs>(r#"{"query":"test"}"#)?
+    assert args.k == 8
+    assert !args.compact
+}
+
+priv const TYPES: str = "troubleshooting how-it-works project-context runbook environment decision glossary learning snippet contact ticket-outcome session-summary"
+
+priv fn search_tool() -> mcp.Tool fails { mcp.Error } {
+    let types = std.json.encode(TYPES.split(" "))
+    let schema = mcp.Schema.parse("""
+        {"type":"object","required":["query"],"additionalProperties":false,"properties":{
+            "query":{"type":"string","maxLength":4096},
+            "k":{"type":"integer","minimum":1,"maximum":25,"default":8},
+            "project":{"type":"string"},"site":{"type":"string"},"tag":{"type":"string"},
+            "type":{"type":"string","enum":$types},
+            "compact":{"type":"boolean","default":false,"description":"Omit body snippets."}
+        }}
+    """)?
+    let tool = mcp.Tool.new("brain_search", "Search active notes by keywords. Full matches precede partial matches.", move schema)
+    mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
+}
+
+priv fn handle(db: Database, pattern: regex.Matcher, call: mcp.Tool.Call) -> mcp.Tool.Result needs { SQLite } {
+    let args = call.decode<SearchArgs>() catch {
+        std.json.Bad { .. } => return mcp.Tool.Result.error("Expected query and optional k, project, type, site, tag, compact")
+    }
+    if args.r#type is .Some(kind) {
+        if !TYPES.split(" ").contains(kind) { return mcp.Tool.Result.error("Unknown note type") }
+    } else {
+        // JSON null decodes as None too. A malformed filter must never broaden a search.
+        let field = std.json.Cursor.new(call.arguments_raw).get_field("type") ?? .None
+        if field.is_some() { return mcp.Tool.Result.error("Expected a note type") }
+    }
+    if args.k < 1 || args.k > 25 { return mcp.Tool.Result.error("k must be between 1 and 25") }
+    if std.text.char_count(args.query) > 4096 { return mcp.Tool.Result.error("Query exceeds 4096 characters") }
+    provide { std.mem.Arena } {
+        match try search(db, pattern, args) {
+            .Ok(text) => mcp.Tool.Result.text(move text)
+            .Err(QueryError { message }) => mcp.Tool.Result.error(move message)
+        }
+    }
+}
+
+priv fn serve(db: Database) -> u8 needs { SQLite, std.sys.Stdio } {
+    try {
+        let pattern = word_pattern()?
+        let catalog = mcp.Catalog.new(tools: [search_tool()?])?
+        let session = mcp.Session.new(mcp.Session.Config.new("brain-preview", "4.0.0-dev"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle(db, pattern, call)
+                let _ = session.reply_tool(call.id, move result)
+            }
+        }
+        0
+    } catch {
+        regex.Refused { why, .. } => { std.sys.Stdio.eprintln(why); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 || args[0].is_empty() {
+        std.sys.Stdio.eprintln("usage: brain-preview /path/to/snapshot.db")
+        return 2
+    }
+    provide { SQLite, std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(args[0]) catch { std.Malformed { .. } => return 2 }
+        let .Some(db) = SQLite.open(path) else {
+            std.sys.Stdio.eprintln("Cannot open snapshot read-only")
+            return 1
+        }
+        defer { let _ = SQLite.close(db) }
+        if !has_supported_schema(db) {
+            std.sys.Stdio.eprintln("Expected a Brain schema v1 snapshot")
+            return 1
+        }
+        serve(db)
+    }
+}
