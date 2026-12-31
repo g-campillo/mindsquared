@@ -3,3 +3,4 @@ brain
 *.db
 *.db-wal
 *.db-shm
+/v4/brain-preview

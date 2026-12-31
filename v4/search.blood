@@ -1,0 +1,74 @@
+namespace brain
+
+priv const SQL: str = """
+    SELECT n.id, n.type, n.project, n.title,
+           CASE WHEN ?7 = 'full' THEN snippet(note_fts, 2, '', '', '…', 32) END
+    FROM note_fts JOIN note n ON n.id = note_fts.rowid
+    WHERE note_fts MATCH ?1 AND n.status = 'active'
+      AND (?2 = '' OR n.project = ?2)
+      AND (?3 = '' OR n.type = ?3)
+      AND (?4 = '' OR n.site = ?4)
+      AND (?5 = '' OR (' ' || n.tags || ' ') LIKE ?5 ESCAPE '\\')
+    ORDER BY bm25(note_fts, 10.0, 5.0, 1.0)
+    LIMIT ?6
+"""
+
+priv struct Results {
+    pub ids: Vec<i64> = []
+    pub lines: Vec<str> = []
+}
+
+priv fn collect(db: Database, args: SearchArgs, expr: str, mut rows: Results)
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let sql = std.ffi.CStr.from_str(SQL) catch {
+        std.Malformed { .. } => fail QueryError { message: "Invalid SQL" }
+    }
+    let .Some(stmt) = SQLite.prepare(db, sql) else {
+        fail QueryError { message: "Expected a Brain database with a searchable FTS5 index" }
+    }
+    defer { let _ = SQLite.finalize(stmt) }
+    let tag = args.tag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    bind_text(stmt, 1, expr)?
+    bind_text(stmt, 2, args.project)?
+    bind_text(stmt, 3, args.r#type ?? "")?
+    bind_text(stmt, 4, args.site)?
+    bind_text(stmt, 5, if tag.is_empty() { "" } else { "% $tag %" })?
+    bind_text(stmt, 6, "${args.k + rows.ids.len()}")?
+    bind_text(stmt, 7, if args.compact { "compact" } else { "full" })?
+    while rows.ids.len() < args.k {
+        let rc = SQLite.step(stmt)
+        if rc == 101 { break } // SQLITE_DONE
+        if rc != 100 { fail QueryError { message: "Search failed (SQLite $rc)" } }
+        let id = SQLite.integer(stmt, 0)
+        if rows.ids.contains(id) { continue }
+        let kind = column_text(stmt, 1)?
+        let project = column_text(stmt, 2)?
+        let title = column_text(stmt, 3)?
+        let suffix = if project.is_empty() { "" } else { " · $project" }
+        let line = "[id $id · $kind$suffix] $title"
+        if !args.compact {
+            let snippet = column_text(stmt, 4)?
+            line.push("\n   $snippet")
+        }
+        rows.ids.push(id)
+        rows.lines.push(move line)
+    }
+}
+
+pub fn search(db: Database, pattern: regex.Matcher, args: SearchArgs) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let words = terms(pattern, args.query)
+    if words.is_empty() { return "query too generic, add a distinctive term" }
+    let rows = Results {}
+    collect(db, args, std.text.join(words, " AND "), mut rows)?
+    let full = rows.ids.len()
+    if full < args.k && words.len() > 1 {
+        collect(db, args, std.text.join(words, " OR "), mut rows)?
+    }
+    let total = rows.ids.len()
+    if total == 0 { return "no hits" }
+    let body = std.text.join(rows.lines, "\n")
+    if full == 0 { return "(loose match: no note contained all terms, so these matched any of them)\n$body" }
+    if full < total { return "($full of $total matched all terms; the rest matched only some)\n$body" }
+    body
+}
