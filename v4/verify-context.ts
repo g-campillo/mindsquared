@@ -167,6 +167,12 @@ export async function verifyContext(dir: string) {
     assert.equal(verified.matches[0].factIndex, 1);
     assert.equal(verified.matches[0].fact?.text, "Restart clover proxy");
     assert(!verified.text.includes("stale lease"));
+    // Both notes are partial matches, but only the unverified one mentions
+    // "alternative". Verification must not override the stronger match.
+    const specific = await scoped("clover proxy alternative spaceship");
+    assert.deepEqual(specific.ids, [8, 10]);
+    assert.deepEqual(specific.matches.map(m => m.match), ["partial", "partial"]);
+    assert.deepEqual((await scoped("clover proxy alternative spaceship", { k: 1 })).ids, [8]);
     const tiny = await scoped("maple install", { budgetTokens: 128 });
     assert.deepEqual(tiny.ids, [1]);
     assert(tiny.matches[0].detailOmitted);

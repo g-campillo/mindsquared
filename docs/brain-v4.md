@@ -202,10 +202,11 @@ or budget. An empty list with zero omitted means no qualifying evidence.
 - Use distinctive terms (up to 64). FTS5 must match both terms of a two-term
   request. For eight or more terms in a single exact project, require 40%
   coverage to allow filler in questions. Otherwise require half the terms.
-  Round both thresholds up. Complete matches
-  precede partial matches. Within each group, prefer recently verified
-  records, then unverified records, then records due for review. BM25 ranks
-  peers. `recent` or `latest` prioritizes edit time within the group. For
+  Round both thresholds up. Complete matches precede partial matches.
+  Within each group, records due for review come last. For complete matches,
+  prefer verified records, then rank by BM25. For partial matches, rank by
+  BM25 and use verification to break ties. `recent` or `latest` prioritizes
+  edit time within the group. For
   activity without keywords, use `task: "recent work"` with a project.
 - A match on archived advice can lead to an active replacement. Intermediate
   notes stay hidden, even across multiple revisions. `match: "replacement"`
