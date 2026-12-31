@@ -132,7 +132,7 @@ Example tool arguments:
 `brain_get` accepts `id`, optional `revision` and `detail`:
 
 - `summary` (default): identity, scope, revision, summary, verification and
-  dependencies. Imported notes start with a null summary and retain their body.
+  dependencies. Plain imports start with a null summary and retain their body.
 - `facts`: adds the ordered facts.
 - `excerpt`: returns bounded original evidence with a `truncated` flag.
 - `full`: includes evidence, facts, dates and metadata.
@@ -188,8 +188,9 @@ keyword lookup and compatibility checks.
 
 `matches` contains at most `k` distinct current records (default 5, range
 1–10). Each can include a matching fact and its zero-based index, a summary,
-or a labeled excerpt. `detailOmitted` means the client should fetch the ID
-before acting. `omitted` counts additional eligible records beyond the limit
+or a labeled excerpt. Use `detail: "facts"` for procedures: it includes the
+summary and ordered facts when they fit. `detailOmitted` means the client
+should fetch the ID before relying on incomplete evidence. `omitted` counts additional eligible records beyond the limit
 or budget. An empty list with zero omitted means no qualifying evidence.
 
 ### Scope, ranking and age
@@ -199,7 +200,9 @@ or budget. An empty list with zero omitted means no qualifying evidence.
   opts into additional results labeled `scope: "other"` after local results.
   These filters guide retrieval; the local database remains a single trust domain.
 - Use distinctive terms (up to 64). FTS5 must match both terms of a two-term
-  request, otherwise at least half the terms rounded up. Complete matches
+  request. For eight or more terms in a single exact project, require 40%
+  coverage to allow filler in questions. Otherwise require half the terms.
+  Round both thresholds up. Complete matches
   precede partial matches. Within each group, prefer recently verified
   records, then unverified records, then records due for review. BM25 ranks
   peers. `recent` or `latest` prioritizes edit time within the group. For
@@ -227,12 +230,25 @@ or budget. An empty list with zero omitted means no qualifying evidence.
 {"name":"brain_get","arguments":{"id":42,"section":"Recovery","budgetTokens":1200}}
 ```
 
+```json
+{"name":"brain_get","arguments":{"id":42,"around":"resetRoute","budgetTokens":1450}}
+```
+
 Choose one selector. `factKind` matches exactly and preserves order. An
 unmatched selector returns an empty facts array. `section` matches a unique
 hash-prefixed heading by text, ignoring case, and includes its subsections.
 The scanner skips indented code and fenced examples with backticks or tildes.
 Missing and ambiguous headings return errors. Excerpts preserve the original
-line endings. If `truncated` is true, fetch more before using a partial command.
+line endings. `around` searches the original body for the first literal match,
+ignoring ASCII case. It returns `startByte` and includes the complete match
+or fails. `truncated` flags missing text on either side of a focused excerpt.
+Fetch more before using a partial command.
+
+For non-excerpt reads, add `related: true` to get `related.outbound` from
+the requested revision and `related.inbound` from current evidence. Both
+arrays contain active IDs, including links across projects. References such
+as `[id 42]` and `notes 42 and 45` count; a bare `id 42` does not. These
+inferred citations are separate from explicit dependencies.
 
 `budgetTokens` accepts 128–16,384. Context and excerpts default to 2,048.
 For a conservative limit across byte-level tokenizers, the server charges
@@ -274,11 +290,17 @@ the ten latest active records. Both accept `structured: true`.
 `brain_save` checks the operation receipt first. Inside the same writer
 transaction it then looks for active duplicates in the same project and
 site, excluding the note explicitly being replaced. Identical content and
-identical bodies of at least 80 characters get a separate check. For up to
-12 FTS candidates from the title, the score is 60% title word Jaccard
-similarity plus 40% word containment across summary, facts and body. A
-score of at least 0.55 with some overlapping evidence prompts review. These
-are provisional thresholds; paraphrases and common boilerplate can fool them.
+identical bodies of at least 80 characters get a separate check. A bodyless
+save with identical summary and fact text (each at least 80 characters)
+also counts as a duplicate even if the title changed. For up to 12 FTS
+candidates from the title, require title Jaccard similarity of at least
+0.25 and overlapping evidence. The score is 60% title word Jaccard
+similarity plus 40% word containment across summary, facts and body.
+Scores from 0.35 to below 0.55 yield a `possiblyRelated` ID and revision
+on the **successful** save receipt. At 0.55 or above, the save fails.
+Summary-only saves of at least 64 characters also use summary terms for
+retrieval. With at least six distinct terms, summary Jaccard similarity
+of 0.65 can trigger a hint by itself.
 
 A duplicate error includes the ID and revision. Inspect it, then update it,
 supersede it, or resubmit with `force: true` for a genuinely separate finding.
@@ -295,6 +317,7 @@ v4/brain-preview recent /path/to/preview.db 5
 v4/brain-preview search /path/to/preview.db -q "vpn routing" -k 3
 v4/brain-preview get /path/to/preview.db 42 facts
 v4/brain-preview review /path/to/preview.db
+v4/brain-preview check-save /path/to/preview.db < save.json
 v4/brain-preview edit /path/to/preview.db < update.json
 ```
 
@@ -303,6 +326,8 @@ FTS integrity checks on an in-memory copy. Allow RAM for the whole store.
 `search` prints text and exits nonzero on a miss. Other reads return JSON.
 CLI `get` defaults to `full`; MCP defaults to `summary`. `edit` takes one
 `brain_update` JSON object on stdin (8 MiB maximum) and writes a revision.
+`check-save` takes `brain_save` arguments and runs just the read-only
+classifier. Its decision is advisory; a concurrent save can change it.
 `mcp DB` is an alias for the default read-only server. Use `--write DB`
 to expose the two mutation tools.
 
@@ -336,21 +361,153 @@ phrases come from the repository. The test checks that the old IDs disappear
 from the default results and that the original evidence survives. It fails
 if the labels need review. The token comparison gives v3 the correct note
 after search and uses `k: 1` for v4. These four tasks share one curated
-record. Measure more projects and full multi-step tasks before treating a
-50% reduction in response tokens as representative.
+record. The separate trial below measures multi-step retrieval.
+
+### Agent workflow
+
+```sh
+bun run v4:setup /private/path/preview.db /private/path/new-workspace
+```
+
+This writes `.mcp.json`, `opencode.json`, `AGENTS.md` and `CLAUDE.md` into
+a **new** directory for `brainpreview`. Registration uses absolute paths;
+keep the workspace private. The default is read-only. Append `--write` only
+for a disposable writable copy. Check client trust, disable conflicting
+registrations and inspect selected tools before use. No global changes are
+made. Bun runs the offline helpers; the installed MCP server uses Blood and
+system SQLite.
+
+Start with `brain_context` using the project and distinctive terms. For
+procedures, use `detail: "facts"`, `k: 2` and `budgetTokens: 2048`. Fetch
+specific missing details with `around`, `section` or a fact selector.
+Use compact keyword search on misses. Check current status before applying
+historical advice. Use a new operation ID for each edit and the revision
+from the last read. Inspect duplicate errors before overriding them.
+
+Optional **authenticated** smoke tests use client subscriptions and send
+synthetic tasks to models. They create disposable databases, restrict tools
+to the preview and check project isolation, obsolete instructions, an unknown
+topic, save, update and duplicate refusal. OpenCode can retain an archived synthetic session.
+Only run these with models and accounts approved for this purpose:
+
+```sh
+bun run v4:agents claude sonnet
+bun run v4:agents opencode openai/gpt-6.3-astra
+```
+
+Both clients passed (Claude Code 2.1.358 and OpenCode 2.7.0). Tool
+sequences vary. The private trial below used separate
+agents with a local retrieval wrapper.
+
+### Reviewed migration
+
+Keep all inputs, outputs and logs in a private directory outside the repo.
+Create a consistent v3 snapshot (for example, SQLite `VACUUM INTO`) and
+freeze it for review. Write one JSON line per active, unreplaced record:
+
+```json
+{"id":42,"summary":"Refresh the route after reconnecting.","facts":[{"kind":"check","text":"Confirm the route uses the VPN interface."}]}
+```
+
+Preserve scope and caveats. Date temporary findings. Use `supersededBy`
+and `reason` only for complete replacements in the same project. Review
+the proposed retirements and factual claims against original evidence.
+
+```sh
+bun run v4:review bind "$D/source.db" "$D/review.jsonl" "$D/manifest.jsonl"
+bun run v4:review prepare "$D/source.db" "$D/manifest.jsonl" "$D/preview.db"
+v4/brain-preview doctor "$D/preview.db"
+```
+
+`bind` fingerprints each original row, defaults fact sources to `v3:ID`
+and refuses missing or repeated targets. Protect the manifest like the
+database: fingerprints check the original rows, and anyone who edits the
+manifest can change the proposed annotations. `prepare` uses `migrate-reviewed`
+on a private copy (16 MiB maximum JSON array), preserves the original fields
+and timestamps in revision 1, and leaves verification unset. Retirements
+use normal revision-checked writes. It compares all original fields again
+and publishes a validated backup without overwriting any file. If active
+rows changed, stop and review the differences on a fresh snapshot. Never
+blindly rebind existing annotations to a changed source.
+
+### Multi-project trial
+
+Use private JSONL probes with `task`, expected active `id` and `required`
+(literal phrases from the evidence). Both implementations receive the
+target's project when known. The private `pairs.jsonl` contains `a`, `b`,
+`reason` and `label` (`duplicate`, `extension`, `contradiction`, `related`
+or `independent`). Warm the token counter on the synthetic suite first.
+
+```sh
+bun run v4:verify --tokens
+bun run v4:benchmark "$D/source.db" "$D/preview.db" "$D/probes.jsonl" --tokens
+bun run v4:calibrate "$D/preview.db" "$D/pairs.jsonl"
+bun v4/replay.ts prepare "$D/preview.db" "$D" "$D/probes.jsonl"
+```
+
+`replay.ts` writes batches of 13 questions and initial responses to
+`trial-N/tasks.jsonl`. Give each answering agent only its batch and access
+to `bun v4/replay.ts read DB TRIAL_DIR TASK_NUMBER around ID 'phrase'`
+or the corresponding `excerpt ID`, `facts ID`, `full ID` or `search 'terms'`
+forms. The wrapper logs responses locally. Collect `answers.jsonl` rows
+with `n`, `id` and `answer`. Have independent reviewers compare each answer
+to its question and full source. Mark missing essential details `partial`,
+wrong or unsupported answers `fail`, otherwise `pass`. Record stale or
+wrong-project guidance as `risk: true`. Score `grades.jsonl` rows (`n`,
+`grade`, `risk`) with `bun v4/replay.ts score DB D PROBES`. Phrase coverage
+is a diagnostic: correct paraphrases can miss the literal strings.
+
+One private rehearsal preserved all 499 originals, added 495 summaries and
+1,225 facts, and retired four records. Only those four created history
+rows. The reviewed file grew from 3.80 to 4.54 MB including the index.
+All 286 remaining active citation edges matched the legacy parser. Backup
+and restore preserved the records, revisions and receipts.
+
+Results for 91 questions across 53 named projects and one unscoped task:
+
+| Retrieval strategy | Expected ID first / top 3 | Calls | Response tokens |
+| --- | ---: | ---: | ---: |
+| v3 search then full first hit | 76 / 88 | 182 | 195,524 |
+| Plain migration, compact context | 75 / 87 | 91 | 42,926 |
+| Reviewed, compact context | 81 / 90 | 91 | 38,366 |
+| Reviewed, ordered facts | 81 / 90 | 91 | 60,348 |
+
+Context comparisons use `k: 5`, `budgetTokens: 4096`. The facts response
+alone contained all required phrases in 56 cases. On the restored copy,
+local p95 was 6 ms for context over stdio and 7 ms for the in-memory v3
+search and fetch. Timings exclude model latency.
+
+In the first agent run, 89 answers passed and two were partial (163 calls,
+123,559 tokens). After correcting two facts, reducing initial results from
+three to two and adding focused excerpts, all 91 passed independent agent
+grading, with no stale or wrong-project guidance flagged. The rerun used
+192 calls and 70,231 response tokens, 64% below the scripted v3 baseline.
+This includes follow-ups and errors, excludes prompts and protocol overhead,
+and uses `o200k_base`. The same probes informed the improvements. The
+results measure agreement with historical sources on this set; they give
+no independent verification of current systems or held-out accuracy.
+
+Of 64 labeled pairs, 54 were active and in scope. None were labeled
+duplicates and none triggered rejection. Leaving each active record out
+in turn produced seven hints and zero rejections. All four controlled
+re-save variants per record were rejected. For 491 shortened summaries
+with changed titles, 46 were rejected, 438 got the intended hint, three
+got another hint and four got none. These variants preserve substantial
+wording. Recall on naturally authored paraphrases remains unknown.
 
 ### Cutover and rollback checklist
 
 1. Keep v3 running during rehearsals. Test each agent with a separate preview
    registration, including its handling of `operationId`, `expectedRevision`,
    summary-first reads and duplicate errors. Keep text results as the default.
-   The preview leaves registration to the client. It does not implement
-   `install`, `$EDITOR` sessions, Markdown or tar transfers, or v3's inferred
-   inbound links. Use SQLite `backup` and `restore` for v4 transfers.
+   Use the workspace helper for preview registrations. Keep v3 available
+   for legacy Markdown imports. Interactive `$EDITOR` sessions and Markdown
+   export are retired. Use SQLite `backup` and `restore` for v4 transfers.
 2. Obtain approval before switching clients. Record existing registrations,
    preserve the v3 binary, pause all writers and keep an independent v3
-   backup. Repeat `--corpus` on the paused source. Run `migrate SOURCE NEW_DB`
-   into a new private path. Check `doctor`, counts and sample IDs. Run
+   backup. Repeat `--corpus` on the paused source. Run
+   `bun run v4:review prepare SOURCE MANIFEST NEW_DB` into a new private
+   path using the reviewed manifest. Check `doctor`, counts and sample IDs. Run
    `backup NEW_DB BASELINE` and `restore BASELINE CHECK_DB`, then `doctor`
    on the restored file. Retain the baseline for reconciliation.
 3. Switch one client to read-only v4 and check search, context, get, recent

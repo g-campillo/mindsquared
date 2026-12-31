@@ -14,7 +14,9 @@ priv const MIGRATE: str = """
     ALTER TABLE note ADD COLUMN fact_text TEXT NOT NULL DEFAULT '';
     ALTER TABLE note ADD COLUMN dependencies TEXT NOT NULL DEFAULT '[]' CHECK(json_type(dependencies)='array');
     ALTER TABLE note ADD COLUMN verified_at TEXT;
+"""
 
+priv const INDEX: str = """
     -- Store each revision once. Updates move the previous current row into
     -- history in the same transaction as the write and index replacement.
     CREATE TABLE history AS SELECT * FROM note WHERE 0;
@@ -117,7 +119,41 @@ pub fn validate_store(db: Database, check_index: bool) needs { SQLite, std.mem.A
     }
 }
 
-pub fn snapshot(src: Database, destination: str, migrate: bool)
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Review {
+    pub id: i64
+    pub fingerprint: str
+    pub summary: str
+    pub facts: Vec<Fact>
+}
+
+// Import annotations into the first revision before installing the history
+// triggers. Original evidence, timestamps and verification state stay intact.
+priv fn annotate(db: Database, raw: str) needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let entries = std.json.decode<Vec<Review>>(raw) catch {
+        std.json.Bad { .. } => fail QueryError { message: "Expected an array of reviewed annotations" }
+    }
+    if entries.is_empty() { fail QueryError { message: "Empty review" } }
+    for row in entries {
+        let id = "${row.id}"
+        let original = scalar(db, """
+            SELECT json_array(id,title,body,type,status,project,site,jira,source,tags,superseded_by,created_at,updated_at)
+            FROM note WHERE id=?1 AND status='active' AND superseded_by IS NULL AND summary=''
+        """, [id.clone()])?
+        if original.is_empty() || row.summary.trim().is_empty() ||
+           std.enc.hex_str(std.crypto.sha256(original)) != row.fingerprint {
+            fail QueryError { message: "Missing, duplicate, invalid or changed review target $id" }
+        }
+        let _ = scalar(db, "UPDATE note SET summary=?2,facts=?3,fact_text=?4 WHERE id=?1",
+            [id, row.summary.clone(), std.json.encode(row.facts), project_facts(row.facts)?])?
+    }
+    if scalar(db, "SELECT 1 FROM note WHERE status='active' AND superseded_by IS NULL AND summary='' LIMIT 1", [])? != "" {
+        fail QueryError { message: "Missing annotations for active records; review the new source" }
+    }
+}
+
+pub fn snapshot(src: Database, destination: str, migrate: bool, review: Option<str>)
     needs { SQLite, std.mem.Arena } fails { QueryError } {
     let dest = std.ffi.CStr.from_str(destination) catch {
         std.Malformed { .. } => fail QueryError { message: "Invalid destination" }
@@ -129,7 +165,11 @@ pub fn snapshot(src: Database, destination: str, migrate: bool)
     let db = SQLite.stage_db(stage)
     let expected: i64 = if migrate { 1 } else { 2 }
     if schema_version(db) != expected { fail QueryError { message: "Expected schema v$expected" } }
-    if migrate { script(db, MIGRATE)? }
+    if migrate {
+        script(db, MIGRATE)?
+        if review is .Some(raw) { annotate(db, raw)? }
+        script(db, INDEX)?
+    }
     validate_store(db, true)?
     if SQLite.publish(stage, dest) != 0 {
         fail QueryError { message: "Cannot publish snapshot; use a new path without existing database files" }

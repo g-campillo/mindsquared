@@ -23,16 +23,37 @@ priv fn overlap(a: Set<str>, move b: Set<str>, containment: bool) -> f64 {
     common.to_f64() / divisor.to_f64()
 }
 
-priv fn duplicate_error(id: i64, revision: i64) -> QueryError {
-    QueryError { message: "Possible duplicate: id $id revision $revision. Read it, then update, supersede or use force:true for a separate finding." }
+@derive(Copy, std.Json)
+pub struct Candidate {
+    pub id: i64
+    pub revision: i64
+    pub score: f64
+    pub exact: bool
 }
 
-pub fn check_duplicate(db: Database, args: Save, request: str, projection: str)
+pub fn decision(candidate: Candidate) -> str {
+    if candidate.exact || candidate.score >= 0.55 { return "duplicate" }
+    if candidate.score >= 0.35 { return "related" }
+    "clear"
+}
+
+pub fn check_save(db: Database, args: Save) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let candidate = compare_save(db, args, std.json.encode(args), project_facts(args.facts)?)?
+    let action = decision(candidate)
+    "{\"decision\":\"$action\",\"candidate\":${std.json.encode(candidate)}}"
+}
+
+pub fn compare_save(db: Database, args: Save, request: str, projection: str) -> Candidate
     needs { SQLite, std.mem.Arena } fails { QueryError } {
     let pattern = word_pattern() catch {
         regex.Refused { .. } => fail QueryError { message: "Cannot initialize duplicate check" }
     }
-    let keywords = terms(pattern, args.title[0..args.title.floor_char_boundary(std.num.min(1024, args.title.len()))])
+    let brief = args.body.is_empty() && args.facts.is_empty() && std.text.char_count(args.summary) >= 64
+    let lead = args.title[0..args.title.floor_char_boundary(std.num.min(1024, args.title.len()))]
+    let keywords = if brief {
+        let snippet = args.summary[0..args.summary.floor_char_boundary(std.num.min(512, args.summary.len()))]
+        terms(pattern, "$lead $snippet")
+    } else { terms(pattern, lead) }
     let query = if keywords.is_empty() { "\"\"" } else { std.text.join(keywords, " OR ") }
     // Keep exact matches outside the FTS limit, including punctuation-only
     // titles. A save that replaces one note still checks other active notes.
@@ -46,14 +67,16 @@ pub fn check_duplicate(db: Database, args: Save, request: str, projection: str)
             SELECT * FROM scoped
             WHERE (title=(?1->>'title') AND summary=(?1->>'summary') AND fact_text=?2 AND body=(?1->>'body'))
                OR (length(body)>=80 AND body=(?1->>'body'))
+               OR (length(summary)>=80 AND summary=(?1->>'summary') AND fact_text=?2
+                   AND length(fact_text)>=80 AND (?1->>'body')='')
             ORDER BY id LIMIT 1
         ), candidates AS (
             SELECT s.* FROM note_fts JOIN scoped s ON s.id=note_fts.rowid WHERE note_fts MATCH ?3
             ORDER BY bm25(note_fts,10.0,5.0,1.0),s.id LIMIT 12
         )
-        SELECT id,revision,1,'','' FROM exact
+        SELECT id,revision,1,'','','' FROM exact
         UNION ALL
-        SELECT id,revision,0,title,summary||char(10)||fact_text||body FROM candidates
+        SELECT id,revision,0,title,summary||char(10)||fact_text||body,summary FROM candidates
     """) catch {
         std.Malformed { .. } => fail QueryError { message: "Invalid duplicate SQL" }
     }
@@ -64,23 +87,29 @@ pub fn check_duplicate(db: Database, args: Save, request: str, projection: str)
     bind_text(stmt, 3, query)?
     let title = vocabulary(pattern, args.title)
     let evidence = vocabulary(pattern, "${args.summary}\n$projection${args.body}")
-    let best: f64 = 0.0
-    let match_id: i64 = 0
-    let revision: i64 = 0
+    let best = Candidate { id: 0, revision: 0, score: 0.0, exact: false }
     while true {
         let rc = SQLite.step(stmt)
         if rc == 101 { break }
         if rc != 100 { fail QueryError { message: "Duplicate check failed ($rc)" } }
-        if SQLite.integer(stmt, 2) == 1 { fail duplicate_error(SQLite.integer(stmt, 0), SQLite.integer(stmt, 1)) }
+        if SQLite.integer(stmt, 2) == 1 {
+            return Candidate { id: SQLite.integer(stmt, 0), revision: SQLite.integer(stmt, 1), score: 1.0, exact: true }
+        }
         let t = overlap(title, vocabulary(pattern, column_text(stmt, 3)?), false)
-        if t < 0.25 { continue }
-        let b = overlap(evidence, vocabulary(pattern, column_text(stmt, 4)?), true)
-        let score = 0.6 * t + 0.4 * b
-        if b > 0.0 && score > best {
-            best = score
-            match_id = SQLite.integer(stmt, 0)
-            revision = SQLite.integer(stmt, 1)
+        let score: f64 = 0.0
+        if t >= 0.25 {
+            let b = overlap(evidence, vocabulary(pattern, column_text(stmt, 4)?), true)
+            if b > 0.0 { score = 0.6 * t + 0.4 * b }
+        }
+        // A short re-save may have an entirely different title. A substantial
+        // shared summary warrants a hint, never a rejection on its own.
+        if brief && evidence.len() >= 6 && score < 0.35 &&
+           overlap(evidence, vocabulary(pattern, column_text(stmt, 5)?), false) >= 0.65 {
+            score = 0.35
+        }
+        if score > best.score {
+            best = Candidate { id: SQLite.integer(stmt, 0), revision: SQLite.integer(stmt, 1), score: score, exact: false }
         }
     }
-    if best >= 0.55 { fail duplicate_error(match_id, revision) }
+    best
 }

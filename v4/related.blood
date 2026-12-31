@@ -1,0 +1,65 @@
+namespace brain
+
+// Match explicit note citations, never a bare database row "id 123".
+priv fn references(pattern: regex.Matcher, numbers: regex.Matcher, text: str) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    let matches = regex.find_all(pattern, text)
+    for i in 0..matches.len() {
+        let span = matches[i]
+        let part = text[span.lo..span.hi]
+        let digits = regex.find_all(numbers, part)
+        for j in 0..digits.len() {
+            let n = digits[j]
+            let id = std.num.parse_i64(part[n.lo..n.hi]) ?? 0
+            if id > 0 && !ids.contains(id) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+priv fn ref_pattern() -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(r"(?i)(\[id\s+|\bnotes?\s+)[0-9]+(\s*(,|and|&)\s*[0-9]+)*", budget: .Runtime)?
+}
+
+// Keep legacy prose links separate from explicit dependencies. Resolve lazily
+// so an edit to either end is visible immediately, with no second graph store.
+pub fn related(db: Database, id: i64, revision: str) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    try {
+        let pattern = ref_pattern()?
+        let numbers = regex.Matcher.compile(r"[0-9]+", budget: .Runtime)?
+        let body = scalar(db, "SELECT body FROM revision WHERE id=?1 AND revision=?2", ["$id",revision.clone()])?
+        let refs = references(pattern, numbers, body)
+        let outbound = scalar(db, """
+            SELECT json_group_array(n.id ORDER BY r.key) FROM json_each(?1) r JOIN note n ON r.value=n.id
+            WHERE n.status='active' AND n.superseded_by IS NULL AND n.id<>?2
+        """, [std.json.encode(refs), "$id"])?
+        let sql = std.ffi.CStr.from_str("""
+            SELECT id,body FROM note WHERE status='active' AND superseded_by IS NULL AND id<>?1
+            AND instr(body,?1)>0 AND (instr(lower(body),'[id') OR instr(lower(body),'note')) ORDER BY id
+        """)?
+        let .Some(stmt) = SQLite.prepare(db, sql) else { fail QueryError { message: "Cannot read inbound citations" } }
+        defer { let _ = SQLite.finalize(stmt) }
+        bind_text(stmt, 1, "$id")?
+        let inbound: Vec<i64> = []
+        while true {
+            let rc = SQLite.step(stmt)
+            if rc == 101 { break }
+            if rc != 100 { fail QueryError { message: "Citation lookup failed" } }
+            if references(pattern, numbers, column_text(stmt, 1)?).contains(id) {
+                inbound.push(SQLite.integer(stmt, 0))
+            }
+        }
+        "{\"outbound\":$outbound,\"inbound\":${std.json.encode(inbound)}}"
+    } catch {
+        regex.Refused { .. } => fail QueryError { message: "Invalid citation pattern" }
+        std.Malformed { .. } => fail QueryError { message: "Invalid citation SQL" }
+        _ => ?
+    }
+}
+
+test "citation lists ignore bare IDs and retain order" {
+    let pattern = ref_pattern()?
+    let numbers = regex.Matcher.compile(r"[0-9]+", budget: .Runtime)?
+    let ids = references(pattern, numbers, "row id 123, [id 41], NOTES 15 and 61, 18 & 23. note 15. keynotes 99")
+    assert std.json.encode(ids) == "[41,15,61,18,23]"
+}

@@ -6,8 +6,9 @@ services and no local models.
 The [Blood v4 preview](docs/brain-v4.md) runs alongside this version. It
 supports all six MCP tool names plus `brain_context` on a separate migrated
 database. It uses revision-checked writes, structured facts and bounded
-excerpts. See [preview commands and cutover checks](docs/brain-v4.md#milestone-4-readiness)
-for the v4 interface. The commands below still use v3.
+excerpts. See [agent setup and evaluation](docs/brain-v4.md#agent-workflow)
+for Claude Code and OpenCode, reviewed migration and cutover checks.
+The commands below still use v3.
 
 ## Install
 

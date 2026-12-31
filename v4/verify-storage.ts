@@ -16,7 +16,8 @@ function cli(args: string[], success = true) {
 
 // Use a byte comparison, including nulls, whitespace, and embedded NULs.
 // Never emit a diff containing real records on a mismatch.
-function compareRows(source: string, target: string, legacy: boolean) {
+export function compareRows(source: string, target: string, mode: "migration" | "review" | "backup") {
+  const legacy = mode !== "backup";
   const db = new Database(target, { readonly: true });
   try {
     db.run("ATTACH DATABASE ? AS original", [source]);
@@ -24,7 +25,7 @@ function compareRows(source: string, target: string, legacy: boolean) {
     for (const table of legacy ? ["note"] : ["note", "revision", "operation"]) {
       const cols = db.query(`PRAGMA original.table_info(${table})`).all() as { name: string }[];
       const fields = cols.map(c => `hex(${c.name}),typeof(${c.name})`).join(",");
-      for (const to of legacy ? ["note", "revision"] : [table]) {
+      for (const to of mode === "review" ? ["revision WHERE revision=1"] : legacy ? ["note", "revision"] : [table]) {
         const left = `SELECT ${fields} FROM original.${table}`;
         const right = `SELECT ${fields} FROM main.${to}`;
         for (const diff of [`${left} EXCEPT ${right}`, `${right} EXCEPT ${left}`]) {
@@ -33,7 +34,7 @@ function compareRows(source: string, target: string, legacy: boolean) {
       }
     }
     const counts = db.query("SELECT count(*) AS notes, (SELECT count(*) FROM revision) AS revisions FROM note").get() as any;
-    if (legacy) {
+    if (mode === "migration") {
       assert.equal(counts.notes, counts.revisions);
       assert(!db.query("SELECT 1 FROM history LIMIT 1").get(), "Migration duplicated current content");
     }
@@ -50,11 +51,11 @@ export function roundTrip(path: string) {
   const backup = `${path}.backup.db`;
   const restored = `${path}.restored.db`;
   cli(["migrate", path, migrated]);
-  const n = compareRows(path, migrated, true);
+  const n = compareRows(path, migrated, "migration");
   cli(["backup", migrated, backup]);
   cli(["restore", backup, restored]);
-  compareRows(migrated, restored, false);
-  compareRows(path, restored, true);
+  compareRows(migrated, restored, "backup");
+  compareRows(path, restored, "migration");
   console.log(`Migrated and restored ${n} records, all legacy fields and first revisions match`);
   return restored;
 }
@@ -155,7 +156,7 @@ export async function verifyWrites(dir: string) {
       const backup = join(dir, "updated.db");
       cli(["backup", target, backup]);
       assert(!readdirSync(dir).some(name => name.includes(".stage-")), "Leaked staging files");
-      compareRows(target, backup, false);
+      compareRows(target, backup, "backup");
       const restored = join(dir, "replay.db");
       cli(["restore", backup, restored]);
       const replay = await connect(restored);

@@ -16,6 +16,7 @@ import golden from "../eval/golden.json";
 import { roundTrip, verifyWrites } from "./verify-storage.ts";
 import { verifyContext, measureContext, verifyCurrent } from "./verify-context.ts";
 import { verifyReadiness } from "./verify-readiness.ts";
+import { verifyReview } from "./verify-review.ts";
 import { verifyClients } from "./verify-clients.ts";
 
 const binary = join(import.meta.dir, "brain-preview");
@@ -121,6 +122,7 @@ try {
   await verifyWrites(dir);
   await verifyContext(dir);
   await verifyReadiness(dir);
+  await verifyReview(dir);
   if (process.argv.includes("--clients")) await verifyClients(dir);
   if (process.argv.includes("--corpus")) {
     const snapshot = join(dir, "snapshot.db");

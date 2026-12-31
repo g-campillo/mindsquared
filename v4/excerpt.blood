@@ -43,7 +43,7 @@ priv fn section(body: str, name: str) -> str fails { QueryError } {
 }
 
 // Bound the encoded JSON, including escapes. Never split a UTF-8 scalar.
-priv fn clip(meta: str, text: str, budget: u64) -> str fails { QueryError } {
+priv fn clip(meta: str, text: str, budget: u64, skipped: bool = false) -> str fails { QueryError } {
     let base = meta[0..meta.len() - 1]
     let head = "$base,\"excerpt\":"
     let tail = ",\"truncated\":false}"
@@ -60,15 +60,35 @@ priv fn clip(meta: str, text: str, budget: u64) -> str fails { QueryError } {
     }
     let stop = text.floor_char_boundary(low)
     let encoded = std.json.encode(text[0..stop])
-    if stop < text.len() { return "$head$encoded,\"truncated\":true}" }
+    if skipped || stop < text.len() { return "$head$encoded,\"truncated\":true}" }
     "$head$encoded$tail"
 }
 
-pub fn excerpt(result: str, heading: str, budget: u64) -> str fails { QueryError } {
+priv fn focus(meta: str, body: str, term: str, budget: u64) -> str fails { QueryError } {
+    let at = std.text.find_fold_from(body, term, 0) catch {
+        std.NotFound { .. } => fail QueryError { message: "Phrase not found in original evidence" }
+    }
+    let base = meta[0..meta.len() - 1]
+    let prefix = std.num.min(at, budget / 4)
+    loop {
+        let start = body.floor_char_boundary(at - prefix)
+        let header = "$base,\"startByte\":$start"
+        // Reserve space for metadata, JSON escapes and the whole match.
+        let through = std.json.encode(body[start..at + term.len()])
+        if header.len() + through.len() + 32 <= budget {
+            return clip("$header}", body[start..body.len()], budget, start > 0)?
+        }
+        if prefix == 0 { fail QueryError { message: "Budget too small for matched phrase and metadata" } }
+        prefix = prefix / 2
+    }
+}
+
+pub fn excerpt(result: str, heading: str, around: str, budget: u64) -> str fails { QueryError } {
     try {
         let row = std.json.Cursor.new(result)
         let meta = std.text.from_utf8_slice(row.field("meta")?.raw()?)?
         let body = row.field("body")?.as_str()?
+        if !around.is_empty() { return focus(meta, body, around, budget)? }
         clip(meta, section(body, heading)?, budget)?
     } catch {
         std.json.Bad { .. } => fail QueryError { message: "Invalid excerpt data" }
@@ -91,4 +111,11 @@ test "excerpt budget covers JSON escapes and Unicode" {
     let cursor = std.json.Cursor.new(clipped)
     assert cursor.field("truncated")?.as_bool()?
     assert cursor.field("excerpt")?.as_str()?.starts_with("雪")
+}
+
+test "focused excerpt reports a missing prefix even at end of evidence" {
+    let result = focus("{\"id\":1}", "The quick brown fox jumps over the lazy dog. End", "end", 80)?
+    let row = std.json.Cursor.new(result)
+    assert row.field("truncated")?.as_bool()?
+    assert row.field("excerpt")?.as_str()?.ends_with("End")
 }

@@ -3,17 +3,19 @@ namespace brain
 pub const USAGE: str = """
     brain-preview [mcp | --write] DB
     brain-preview migrate|backup|restore SOURCE NEW_DB
+    brain-preview migrate-reviewed SOURCE NEW_DB < annotations.json
     brain-preview doctor|overview DB
     brain-preview search DB -q QUERY [-k COUNT]
     brain-preview get DB ID [summary|facts|excerpt|full]
     brain-preview recent DB [COUNT]
     brain-preview review DB [AFTER_ID]
+    brain-preview check-save DB < save.json
     brain-preview edit DB < update.json
 """
 
 pub fn valid_command(args: Vec<str>) -> bool {
     match args[0] {
-        "doctor" | "overview" | "edit" => args.len() == 2
+        "doctor" | "overview" | "edit" | "check-save" => args.len() == 2
         "recent" | "review" => args.len() == 2 || args.len() == 3
         "get" => args.len() == 3 || args.len() == 4
         "search" => (args.len() == 4 || (args.len() == 6 && args[4] == "-k")) &&
@@ -58,10 +60,11 @@ pub fn command(db: Database, args: Vec<str>) -> u8 needs { SQLite, std.mem.Arena
                 if text == "no hits" || text.starts_with("query too generic") { fail QueryError { message: text } }
                 text
             }
-            "edit" => {
+            "edit" | "check-save" => {
                 let raw = std.sys.Stdio.read_all_bytes(8388608)?.into_str()?
                 validate_fields(raw)?
-                write(db, .Update(std.json.decode<Update>(raw)?))?
+                if cmd == "edit" { write(db, .Update(std.json.decode<Update>(raw)?))? }
+                else { check_save(db, std.json.decode<Save>(raw)?)? }
             }
             _ => return 2
         }
@@ -71,7 +74,7 @@ pub fn command(db: Database, args: Vec<str>) -> u8 needs { SQLite, std.mem.Arena
         QueryError { message } => { std.sys.Stdio.eprintln(message); 1 }
         regex.Refused { why, .. } => { std.sys.Stdio.eprintln(why); 1 }
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read stdin or write stdout"); 1 }
-        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Expected brain_update JSON on stdin"); 2 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Expected matching tool arguments on stdin"); 2 }
         _ => { std.sys.Stdio.eprintln(USAGE); 2 }
     }
 }
