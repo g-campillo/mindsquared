@@ -18,7 +18,7 @@ test "default search parameters" {
     assert !args.compact
 }
 
-priv const TYPES: str = "troubleshooting how-it-works project-context runbook environment decision glossary learning snippet contact ticket-outcome session-summary"
+pub const TYPES: str = "troubleshooting how-it-works project-context runbook environment decision glossary learning snippet contact ticket-outcome session-summary"
 
 priv fn search_tool() -> mcp.Tool fails { mcp.Error } {
     let types = std.json.encode(TYPES.split(" "))
@@ -56,15 +56,25 @@ priv fn handle(db: Database, pattern: regex.Matcher, call: mcp.Tool.Call) -> mcp
     }
 }
 
-priv fn serve(db: Database) -> u8 needs { SQLite, std.sys.Stdio } {
+priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, std.sys.Stdio } {
     try {
         let pattern = word_pattern()?
-        let catalog = mcp.Catalog.new(tools: [search_tool()?])?
+        let tools: Vec<mcp.Tool> = [search_tool()?]
+        if version == 2 { tools.push(get_tool()?) }
+        if writable {
+            tools.push(save_tool()?)
+            tools.push(update_tool()?)
+        }
+        let catalog = mcp.Catalog.new(tools: move tools)?
         let session = mcp.Session.new(mcp.Session.Config.new("brain-preview", "4.0.0-dev"), move catalog)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             if event is .CallTool(call) {
-                let result = handle(db, pattern, call)
+                let result = if call.name == "brain_search" {
+                    handle(db, pattern, call)
+                } else {
+                    handle_record(db, call, writable)
+                }
                 let _ = session.reply_tool(call.id, move result)
             }
         }
@@ -78,21 +88,41 @@ priv fn serve(db: Database) -> u8 needs { SQLite, std.sys.Stdio } {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() != 1 || args[0].is_empty() {
-        std.sys.Stdio.eprintln("usage: brain-preview /path/to/snapshot.db")
+    let copying = args.len() == 3 && (args[0] == "migrate" || args[0] == "backup" || args[0] == "restore")
+    let writable = args.len() == 2 && args[0] == "--write"
+    if !copying && !writable && args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: brain-preview [--write] DB | brain-preview migrate|backup|restore SOURCE NEW_DB")
         return 2
     }
     provide { SQLite, std.mem.Arena } {
-        let path = std.ffi.CStr.from_str(args[0]) catch { std.Malformed { .. } => return 2 }
-        let .Some(db) = SQLite.open(path) else {
-            std.sys.Stdio.eprintln("Cannot open snapshot read-only")
+        let source = if args.len() == 1 { args[0] } else { args[1] }
+        if source.is_empty() { return 2 }
+        let path = std.ffi.CStr.from_str(source) catch { std.Malformed { .. } => return 2 }
+        let .Some(db) = SQLite.open(path, if writable { 1 } else { 0 }) else {
+            std.sys.Stdio.eprintln("Cannot open existing database")
             return 1
         }
         defer { let _ = SQLite.close(db) }
-        if !has_supported_schema(db) {
-            std.sys.Stdio.eprintln("Expected a Brain schema v1 snapshot")
+        if copying {
+            snapshot(db, args[2], args[0] == "migrate") catch {
+                QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            return 0
+        }
+        let version = schema_version(db)
+        if version == 1 && !writable { return serve(db, version, false) }
+        if version != 2 {
+            std.sys.Stdio.eprintln("Expected a migrated schema v2 database (v1 is read-only)")
             return 1
         }
-        serve(db)
+        validate_store(db, writable) catch {
+            QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        if writable {
+            script(db, "PRAGMA journal_mode=WAL") catch {
+                QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+        }
+        serve(db, version, writable)
     }
 }

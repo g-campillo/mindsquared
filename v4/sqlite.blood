@@ -6,8 +6,16 @@ pub struct Database { priv raw: u64 }
 @repr(transparent)
 pub struct Statement { priv raw: u64 }
 
+@repr(transparent)
+pub struct Stage { priv raw: u64 }
+
 pub extern service SQLite {
-    fn open(path: std.ffi.CStr) -> Option<Database> = "brain_open"
+    fn open(path: std.ffi.CStr, writable: i32) -> Option<Database> = "brain_open"
+    fn stage(db: Database, dest: std.ffi.CStr) -> Option<Stage> = "brain_stage"
+    fn stage_db(stage: Stage) -> Database = "brain_stage_db"
+    fn discard(stage: Stage) = "brain_discard"
+    fn publish(stage: Stage, dest: std.ffi.CStr) -> i32 = "brain_publish"
+    fn exec(db: Database, sql: std.ffi.CStr) -> i32 = "brain_exec"
     fn close(db: Database) -> i32 = "sqlite3_close"
     fn prepare(db: Database, sql: std.ffi.CStr) -> Option<Statement> = "brain_prepare"
     fn bind(stmt: Statement, index: i32, value: std.ffi.CStr) -> i32 = "brain_bind"
@@ -20,15 +28,49 @@ pub extern service SQLite {
 
 pub struct QueryError { pub message: str }
 
-pub fn has_supported_schema(db: Database) -> bool needs { SQLite } {
-    let .Some(stmt) = SQLite.prepare(db, c"PRAGMA user_version") else { return false }
+pub fn schema_version(db: Database) -> i64 needs { SQLite } {
+    let .Some(stmt) = SQLite.prepare(db, c"PRAGMA user_version") else { return -1 }
     defer { let _ = SQLite.finalize(stmt) }
-    SQLite.step(stmt) == 100 && SQLite.integer(stmt, 0) == 1
+    if SQLite.step(stmt) != 100 { return -1 }
+    SQLite.integer(stmt, 0)
+}
+
+// Only fixed application SQL goes through exec. Values always use bindings.
+pub fn script(db: Database, sql: str) needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let text = std.ffi.CStr.from_str(sql) catch {
+        std.Malformed { .. } => fail QueryError { message: "Invalid SQL" }
+    }
+    let rc = SQLite.exec(db, text)
+    if rc != 0 { fail QueryError { message: "SQLite script failed ($rc)" } }
+}
+
+// Statements return at most one value. Always step RETURNING through DONE
+// before reporting success; SQLite can still reject a write at that point.
+pub fn scalar(db: Database, sql: str, values: Vec<str>) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let text = std.ffi.CStr.from_str(sql) catch {
+        std.Malformed { .. } => fail QueryError { message: "Invalid SQL" }
+    }
+    let .Some(stmt) = SQLite.prepare(db, text) else {
+        fail QueryError { message: "Could not prepare statement; check database schema" }
+    }
+    defer { let _ = SQLite.finalize(stmt) }
+    for i in 0..values.len() {
+        bind_text(stmt, (i + 1).to_i32(), values[i])?
+    }
+    let rc = SQLite.step(stmt)
+    let value = ""
+    if rc == 100 {
+        value = column_text(stmt, 0)?
+        rc = SQLite.step(stmt)
+    }
+    if rc != 101 { fail QueryError { message: "SQLite statement failed ($rc)" } }
+    value
 }
 
 pub fn bind_text(stmt: Statement, index: i32, value: str) needs { SQLite, std.mem.Arena } fails { QueryError } {
     let text = std.ffi.CStr.from_str(value) catch {
-        std.Malformed { .. } => fail QueryError { message: "Filter contains NUL" }
+        std.Malformed { .. } => fail QueryError { message: "Parameter contains NUL" }
     }
     if SQLite.bind(stmt, index, text) != 0 {
         fail QueryError { message: "Could not bind search parameter" }

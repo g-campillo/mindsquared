@@ -1,0 +1,102 @@
+namespace brain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Get {
+    pub id: i64
+    pub revision: Option<i64>
+    pub detail: str = "summary"
+}
+
+pub fn get_tool() -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse("""
+        {"type":"object","required":["id"],"additionalProperties":false,"properties":{
+            "id":{"type":"integer"},"revision":{"type":"integer","minimum":1},
+            "detail":{"type":"string","enum":["summary","facts","full"],"default":"summary"}
+        }}
+    """)?
+    let tool = mcp.Tool.new("brain_get", "Read a note or historical revision. Request full for original evidence and legacy notes.", move schema)
+    mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
+}
+
+priv const FIELDS: str = """
+    "operationId":{"type":"string","minLength":1,"maxLength":128},
+    "title":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},
+    "facts":{"type":"array","items":{"type":"object","required":["kind","text"],
+        "additionalProperties":false,"properties":{"kind":{"type":"string"},"text":{"type":"string"},"source":{"type":"string"}}}},
+    "dependsOn":{"type":"array","uniqueItems":true,"items":{"type":"integer"}}
+"""
+
+pub fn save_tool() -> mcp.Tool fails { mcp.Error } {
+    let types = std.json.encode(TYPES.split(" "))
+    let schema = mcp.Schema.parse("""
+        {"type":"object","required":["operationId","title","summary"],"additionalProperties":false,
+         "properties":{$FIELDS,"body":{"type":"string"},"type":{"type":"string","enum":$types},
+            "project":{"type":"string"},"site":{"type":"string"},"jira":{"type":"string"},
+            "source":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},
+            "supersedes":{"type":"object","additionalProperties":false,"required":["id","expectedRevision"],
+                "properties":{"id":{"type":"integer"},"expectedRevision":{"type":"integer","minimum":1}}}
+        }}
+    """)?
+    mcp.Tool.new("brain_save", "Store a finding, optional ordered facts and verbatim body. Use a unique operationId; reuse only for retries. supersedes archives the previous note atomically.", move schema)
+}
+
+pub fn update_tool() -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse("""
+        {"type":"object","required":["operationId","id","expectedRevision"],"additionalProperties":false,
+         "properties":{$FIELDS,"id":{"type":"integer"},"expectedRevision":{"type":"integer","minimum":1},
+            "append":{"type":"string"},"archive":{"type":"boolean"},"verify":{"type":"boolean"},
+            "restoreRevision":{"type":"integer","minimum":1}
+        }}
+    """)?
+    mcp.Tool.new("brain_update", "Use current revision from brain_get and a unique operationId. Replace supplied fields or append evidence. Archive or restore separately. Reuse operationId only for retries.", move schema)
+}
+
+// Always expose the current status and replacement, even on historical reads.
+priv fn get(db: Database, args: Get) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    if args.detail != "summary" && args.detail != "facts" && args.detail != "full" {
+        fail QueryError { message: "Expected detail summary, facts or full" }
+    }
+    let revision = if args.revision is .Some(r) { "$r" } else { "" }
+    let result = scalar(db, """
+        SELECT json_patch(
+            json_object('id',r.id,'revision',r.revision,'currentRevision',n.revision,
+                'status',n.status,'supersededBy',n.superseded_by,'verifiedAt',r.verified_at,
+                'title',r.title,'type',r.type,'project',r.project,'summary',nullif(r.summary,''),
+                'dependsOn',json(r.dependencies),'factCount',json_array_length(r.facts),
+                'hasEvidence',json(CASE WHEN r.body='' THEN 'false' ELSE 'true' END)),
+            CASE ?3 WHEN 'full' THEN json_object('body',r.body,'facts',json(r.facts),'source',r.source,
+                'tags',r.tags,'site',r.site,'jira',r.jira,'createdAt',r.created_at,
+                'updatedAt',r.updated_at,'revisionStatus',r.status)
+            WHEN 'facts' THEN json_object('facts',json(r.facts)) ELSE '{}' END)
+        FROM note n JOIN revision r ON r.id=n.id
+        WHERE n.id=?1 AND r.revision=coalesce(nullif(?2,''),n.revision)
+    """, ["${args.id}", revision, args.detail.clone()])?
+    if result.is_empty() { fail QueryError { message: "Note or revision not found" } }
+    result
+}
+
+pub fn handle_record(db: Database, call: mcp.Tool.Call, writable: bool) -> mcp.Tool.Result needs { SQLite } {
+    provide { std.mem.Arena } {
+        try {
+            // Option fields normally treat null as omission. Never silently
+            // drop a replacement target or revision supplied by a caller.
+            let input = std.json.Cursor.new(call.arguments_raw)
+            while input.next_field()? is .Some(field) {
+                if field.value.kind()? is .Null {
+                    return mcp.Tool.Result.error("Omit unused fields instead of supplying null")
+                }
+            }
+            let json = match call.name {
+                "brain_get" => get(db, call.decode<Get>()?)?,
+                "brain_save" if writable => write(db, .Save(call.decode<Save>()?))?,
+                "brain_update" if writable => write(db, .Update(call.decode<Update>()?))?,
+                _ => return mcp.Tool.Result.error("Tool unavailable in this mode"),
+            }
+            mcp.Tool.Result.text(move json)
+        } catch {
+            std.json.Bad { .. } => mcp.Tool.Result.error("Arguments do not match this tool schema")
+            QueryError { message } => mcp.Tool.Result.error(move message)
+        }
+    }
+}

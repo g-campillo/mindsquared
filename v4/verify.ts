@@ -13,6 +13,7 @@ import { buildServer } from "../src/mcp.ts";
 import { saveNote, updateNote } from "../src/notes.ts";
 import { score, type Probe } from "../eval/score.ts";
 import golden from "../eval/golden.json";
+import { roundTrip, verifyWrites } from "./verify-storage.ts";
 
 const binary = join(import.meta.dir, "brain-preview");
 const tool = "brain_search";
@@ -27,7 +28,7 @@ async function search(client: Client, args: Args) {
   return content[0].text;
 }
 
-async function compare(path: string, queries: Args[], corpus: boolean) {
+async function compare(path: string, queries: Args[], corpus: boolean, migrated = path) {
   const db = new Database(path, { readonly: true });
   const original = new Client({ name: "baseline", version: "1" });
   const preview = new Client({ name: "preview", version: "1" });
@@ -37,9 +38,9 @@ async function compare(path: string, queries: Args[], corpus: boolean) {
   try {
     await buildServer(db).connect(server);
     await original.connect(client);
-    await preview.connect(new StdioClientTransport({ command: binary, args: [path] }));
+    await preview.connect(new StdioClientTransport({ command: binary, args: [migrated] }));
     const { tools } = await preview.listTools();
-    assert.deepEqual(tools.map(t => t.name), [tool]);
+    assert.deepEqual(tools.map(t => t.name), migrated === path ? [tool] : [tool, "brain_get"]);
     assert.equal(tools[0].annotations?.readOnlyHint, true);
     assert.deepEqual(tools[0].inputSchema.required, ["query"]);
     for (const args of [{}, { query: 1 }, { query: "abc", k: 0 }, { query: "abc", k: 26 },
@@ -112,6 +113,7 @@ try {
     { query: "vpn", site: "local" }, { query: "vpn", type: "decision" },
     { query: "vpn", project: "' OR 1=1 --" }, { query: "dns", k: 25 },
   ], false);
+  await verifyWrites(dir);
   if (process.argv.includes("--corpus")) {
     const snapshot = join(dir, "snapshot.db");
     const source = new Database(dbPath(), { readonly: true });
@@ -120,7 +122,7 @@ try {
     } finally {
       source.close();
     }
-    await compare(snapshot, golden.queries.map(({ query }) => ({ query })), true);
+    await compare(snapshot, golden.queries.map(({ query }) => ({ query })), true, roundTrip(snapshot));
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

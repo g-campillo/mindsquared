@@ -4,7 +4,8 @@ Persistent knowledge base for Claude Code. One binary, one SQLite file, no
 services and no local models.
 
 The [Blood v4 preview](docs/brain-v4.md) runs alongside this version. It
-supports read-only MCP search on a snapshot, including compact results.
+supports compact search, structured notes, revision history and opt-in
+writes on a separate migrated database. The commands below still use v3.
 
 ## Install
 
