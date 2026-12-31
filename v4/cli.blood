@@ -1,0 +1,77 @@
+namespace brain
+
+pub const USAGE: str = """
+    brain-preview [mcp | --write] DB
+    brain-preview migrate|backup|restore SOURCE NEW_DB
+    brain-preview doctor|overview DB
+    brain-preview search DB -q QUERY [-k COUNT]
+    brain-preview get DB ID [summary|facts|excerpt|full]
+    brain-preview recent DB [COUNT]
+    brain-preview review DB [AFTER_ID]
+    brain-preview edit DB < update.json
+"""
+
+pub fn valid_command(args: Vec<str>) -> bool {
+    match args[0] {
+        "doctor" | "overview" | "edit" => args.len() == 2
+        "recent" | "review" => args.len() == 2 || args.len() == 3
+        "get" => args.len() == 3 || args.len() == 4
+        "search" => (args.len() == 4 || (args.len() == 6 && args[4] == "-k")) &&
+                    (args[2] == "-q" || args[2] == "--query")
+        _ => false
+    }
+}
+
+priv fn doctor(db: Database) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let .Some(copy) = SQLite.clone_db(db) else { fail QueryError { message: "Cannot snapshot database for doctor" } }
+    defer { let _ = SQLite.close(copy) }
+    validate_store(copy, true)?
+    scalar(copy, """
+        SELECT json_object('schema',2,'sqlite','ok','fts','ok','active',count(*) FILTER(WHERE status='active'),
+            'records',count(*),'history',(SELECT count(*) FROM history),'operations',(SELECT count(*) FROM operation))
+        FROM note
+    """, [])?
+}
+
+pub fn command(db: Database, args: Vec<str>) -> u8 needs { SQLite, std.mem.Arena, std.sys.Stdio } {
+    try {
+        let cmd = args[0]
+        if cmd != "doctor" && cmd != "edit" { validate_store(db, false)? }
+        let result = match cmd {
+            "doctor" => doctor(db)?
+            "overview" => overview(db)?
+            "review" => {
+                let after = if args.len() == 3 { std.num.parse_i64(args[2])? } else { 0 }
+                if after < 0 { fail QueryError { message: "Negative cursor" } }
+                review(db, after)?
+            }
+            "recent" => recent(db, Recent { n: if args.len() == 3 { std.num.parse_u64(args[2])? } else { 10 } })?
+            "get" => get(db, Get { id: std.num.parse_i64(args[2])?,
+                revision: .None, fact_index: .None, fact_kind: .None, section: .None, budget_tokens: .None,
+                detail: if args.len() == 4 { args[3].clone() } else { "full" } })?
+            "search" => {
+                let k = if args.len() == 6 { std.num.parse_u64(args[5])? } else { 8 }
+                if k < 1 || k > 25 || args[3].trim().is_empty() || std.text.char_count(args[3]) > 4096 {
+                    fail QueryError { message: "Expected a query and k between 1 and 25" }
+                }
+                let text = search(db, word_pattern()?, SearchArgs { query: args[3].clone(), k: k, r#type: .None })?
+                if text == "no hits" || text.starts_with("query too generic") { fail QueryError { message: text } }
+                text
+            }
+            "edit" => {
+                let raw = std.sys.Stdio.read_all_bytes(8388608)?.into_str()?
+                validate_fields(raw)?
+                write(db, .Update(std.json.decode<Update>(raw)?))?
+            }
+            _ => return 2
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("$result\n").view_of())?
+        0
+    } catch {
+        QueryError { message } => { std.sys.Stdio.eprintln(message); 1 }
+        regex.Refused { why, .. } => { std.sys.Stdio.eprintln(why); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read stdin or write stdout"); 1 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Expected brain_update JSON on stdin"); 2 }
+        _ => { std.sys.Stdio.eprintln(USAGE); 2 }
+    }
+}

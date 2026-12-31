@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -94,7 +94,7 @@ export async function verifyWrites(dir: string) {
     try {
       const reader = await connect(target, false);
       clients.push(reader);
-      assert.deepEqual((await reader.listTools()).tools.map(t => t.name).sort(), ["brain_context", "brain_get", "brain_search"]);
+      assert.deepEqual((await reader.listTools()).tools.map(t => t.name).sort(), ["brain_context", "brain_get", "brain_overview", "brain_recent", "brain_search"]);
       assert.equal((await call(reader, "brain_get", { id: 9, detail: "full" })).body, first.body);
       assert.equal((await call(reader, "brain_get", { id: 9 })).supersededBy, 10);
       const a = await connect(target);
@@ -154,6 +154,7 @@ export async function verifyWrites(dir: string) {
       assert.equal((db.query("SELECT count(*) AS n FROM note").get() as any).n, 2);
       const backup = join(dir, "updated.db");
       cli(["backup", target, backup]);
+      assert(!readdirSync(dir).some(name => name.includes(".stage-")), "Leaked staging files");
       compareRows(target, backup, false);
       const restored = join(dir, "replay.db");
       cli(["restore", backup, restored]);
@@ -167,9 +168,14 @@ export async function verifyWrites(dir: string) {
         assert.equal((check.query("SELECT count(*) AS n FROM relation WHERE kind='supersedes'").get() as any).n, 2);
         assert.equal((check.query("SELECT text FROM fact WHERE id=11 AND revision=1 AND position=1").get() as any).text, save.facts[1].text);
         check.exec("INSERT INTO note_fts(note_fts) VALUES('delete-all')");
+        cli(["doctor", backup], false);
         const invalid = join(dir, "invalid.db");
         cli(["restore", backup, invalid], false);
         assert(!existsSync(invalid));
+        assert(!readdirSync(dir).some(name => name.includes(".stage-")), "Failed restore leaked staging files");
+        check.exec("INSERT INTO note_fts(note_fts) VALUES('rebuild'); DROP TRIGGER note_update");
+        cli(["doctor", backup], false);
+        cli(["--write", backup], false);
       } finally { check.close(); }
       console.log("Storage: WAL snapshot, read-only access, two writers, retries, stale writes, revisions, FTS, rollback and archive passed");
     } finally {

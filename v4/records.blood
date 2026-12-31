@@ -33,6 +33,8 @@ pub fn get_tool() -> mcp.Tool fails { mcp.Error } {
 priv const FIELDS: str = """
     "operationId":{"type":"string","minLength":1,"maxLength":128},
     "title":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},
+    "body":{"type":"string"},"project":{"type":"string"},"site":{"type":"string"},"jira":{"type":"string"},
+    "tags":{"type":"array","items":{"type":"string"}},
     "facts":{"type":"array","items":{"type":"object","required":["kind","text"],
         "additionalProperties":false,"properties":{"kind":{"type":"string"},"text":{"type":"string"},"source":{"type":"string"}}}},
     "dependsOn":{"type":"array","uniqueItems":true,"items":{"type":"integer"}}
@@ -42,9 +44,8 @@ pub fn save_tool() -> mcp.Tool fails { mcp.Error } {
     let types = std.json.encode(TYPES.split(" "))
     let schema = mcp.Schema.parse("""
         {"type":"object","required":["operationId","title","summary"],"additionalProperties":false,
-         "properties":{$FIELDS,"body":{"type":"string"},"type":{"type":"string","enum":$types},
-            "project":{"type":"string"},"site":{"type":"string"},"jira":{"type":"string"},
-            "source":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},
+         "properties":{$FIELDS,"type":{"type":"string","enum":$types},
+            "source":{"type":"string"},"force":{"type":"boolean","description":"Allow a reviewed near-duplicate."},
             "supersedes":{"type":"object","additionalProperties":false,"required":["id","expectedRevision"],
                 "properties":{"id":{"type":"integer"},"expectedRevision":{"type":"integer","minimum":1}}}
         }}
@@ -53,10 +54,12 @@ pub fn save_tool() -> mcp.Tool fails { mcp.Error } {
 }
 
 pub fn update_tool() -> mcp.Tool fails { mcp.Error } {
+    let types = std.json.encode(TYPES.split(" "))
     let schema = mcp.Schema.parse("""
         {"type":"object","required":["operationId","id","expectedRevision"],"additionalProperties":false,
          "properties":{$FIELDS,"id":{"type":"integer"},"expectedRevision":{"type":"integer","minimum":1},
             "append":{"type":"string"},"archive":{"type":"boolean"},"verify":{"type":"boolean"},
+            "type":{"type":"string","enum":$types},"supersededBy":{"type":"integer","description":"Existing replacement ID; requires archive:true."},
             "restoreRevision":{"type":"integer","minimum":1}
         }}
     """)?
@@ -64,7 +67,7 @@ pub fn update_tool() -> mcp.Tool fails { mcp.Error } {
 }
 
 // Always expose the current status and replacement, even on historical reads.
-priv fn get(db: Database, args: Get) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+pub fn get(db: Database, args: Get) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
     let select_fact = args.fact_index.is_some() || args.fact_kind.is_some()
     let extract = args.detail == "excerpt" || args.section.is_some()
     if (args.fact_index.is_some() && args.fact_kind.is_some()) || (extract && select_fact) ||
@@ -119,18 +122,33 @@ priv fn response(move json: str, structured: bool) -> mcp.Tool.Result fails { mc
     mcp.Tool.Result { content: [], structured: .Some(mcp.JsonValue.parse(json)?) }
 }
 
+pub fn validate_fields(raw: str) fails { std.json.Bad, QueryError } {
+    let input = std.json.Cursor.new(raw)
+    while input.next_field()? is .Some(field) {
+        if field.value.kind()? is .Null {
+            fail QueryError { message: "Omit unused fields instead of supplying null" }
+        }
+    }
+}
+
 pub fn handle_record(db: Database, pattern: regex.Matcher, call: mcp.Tool.Call, writable: bool) -> mcp.Tool.Result needs { SQLite } {
     provide { std.mem.Arena } {
         try {
             // Option fields normally treat null as omission. Never silently
             // drop a replacement target or revision supplied by a caller.
-            let input = std.json.Cursor.new(call.arguments_raw)
-            while input.next_field()? is .Some(field) {
-                if field.value.kind()? is .Null {
-                    return mcp.Tool.Result.error("Omit unused fields instead of supplying null")
-                }
-            }
+            validate_fields(call.arguments_raw)?
             match call.name {
+                "brain_recent" => {
+                    let args = call.decode<Recent>()?
+                    let raw = std.json.Cursor.new(call.arguments_raw)
+                    for key in ["project","site","type","tag"] {
+                        if raw.get_field(key)? is .Some(value) {
+                            if value.as_str()?.trim().is_empty() { return mcp.Tool.Result.error("Empty filter") }
+                        }
+                    }
+                    response(recent(db, args)?, args.structured)?
+                }
+                "brain_overview" => response(overview(db)?, call.decode<Overview>()?.structured)?,
                 "brain_get" => {
                     let args = call.decode<Get>()?
                     response(get(db, args)?, args.structured)?

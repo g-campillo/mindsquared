@@ -1,0 +1,86 @@
+namespace brain
+
+// Score unstemmed words. Use a set so long evidence doesn't turn into a
+// quadratic scan while the writer holds BEGIN IMMEDIATE.
+priv fn vocabulary(pattern: regex.Matcher, text: str) -> Set<str> {
+    let lower = std.text.lower(text)
+    let words: Set<str> = Set.new()
+    let spans = regex.find_all(pattern, lower)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let word = lower[span.lo..span.hi]
+        if !STOP.contains(" $word ") { let _ = words.insert(word.clone()) }
+    }
+    words
+}
+
+priv fn overlap(a: Set<str>, move b: Set<str>, containment: bool) -> f64 {
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let total = a.len() + b.len()
+    let smaller = std.num.min(a.len(), b.len())
+    let common = std.Set.intersection(move b, a.clone()).len()
+    let divisor = if containment { smaller } else { total - common }
+    common.to_f64() / divisor.to_f64()
+}
+
+priv fn duplicate_error(id: i64, revision: i64) -> QueryError {
+    QueryError { message: "Possible duplicate: id $id revision $revision. Read it, then update, supersede or use force:true for a separate finding." }
+}
+
+pub fn check_duplicate(db: Database, args: Save, request: str, projection: str)
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let pattern = word_pattern() catch {
+        regex.Refused { .. } => fail QueryError { message: "Cannot initialize duplicate check" }
+    }
+    let keywords = terms(pattern, args.title[0..args.title.floor_char_boundary(std.num.min(1024, args.title.len()))])
+    let query = if keywords.is_empty() { "\"\"" } else { std.text.join(keywords, " OR ") }
+    // Keep exact matches outside the FTS limit, including punctuation-only
+    // titles. A save that replaces one note still checks other active notes.
+    let sql = std.ffi.CStr.from_str("""
+        WITH scoped AS (
+            SELECT id,revision,title,summary,fact_text,body FROM note
+            WHERE status='active' AND superseded_by IS NULL
+              AND project IS (?1->>'project') AND site IS (?1->>'site')
+              AND id IS NOT (?1->>'$.supersedes.id')
+        ), exact AS (
+            SELECT * FROM scoped
+            WHERE (title=(?1->>'title') AND summary=(?1->>'summary') AND fact_text=?2 AND body=(?1->>'body'))
+               OR (length(body)>=80 AND body=(?1->>'body'))
+            ORDER BY id LIMIT 1
+        ), candidates AS (
+            SELECT s.* FROM note_fts JOIN scoped s ON s.id=note_fts.rowid WHERE note_fts MATCH ?3
+            ORDER BY bm25(note_fts,10.0,5.0,1.0),s.id LIMIT 12
+        )
+        SELECT id,revision,1,'','' FROM exact
+        UNION ALL
+        SELECT id,revision,0,title,summary||char(10)||fact_text||body FROM candidates
+    """) catch {
+        std.Malformed { .. } => fail QueryError { message: "Invalid duplicate SQL" }
+    }
+    let .Some(stmt) = SQLite.prepare(db, sql) else { fail QueryError { message: "Cannot prepare duplicate check" } }
+    defer { let _ = SQLite.finalize(stmt) }
+    bind_text(stmt, 1, request)?
+    bind_text(stmt, 2, projection)?
+    bind_text(stmt, 3, query)?
+    let title = vocabulary(pattern, args.title)
+    let evidence = vocabulary(pattern, "${args.summary}\n$projection${args.body}")
+    let best: f64 = 0.0
+    let match_id: i64 = 0
+    let revision: i64 = 0
+    while true {
+        let rc = SQLite.step(stmt)
+        if rc == 101 { break }
+        if rc != 100 { fail QueryError { message: "Duplicate check failed ($rc)" } }
+        if SQLite.integer(stmt, 2) == 1 { fail duplicate_error(SQLite.integer(stmt, 0), SQLite.integer(stmt, 1)) }
+        let t = overlap(title, vocabulary(pattern, column_text(stmt, 3)?), false)
+        if t < 0.25 { continue }
+        let b = overlap(evidence, vocabulary(pattern, column_text(stmt, 4)?), true)
+        let score = 0.6 * t + 0.4 * b
+        if b > 0.0 && score > best {
+            best = score
+            match_id = SQLite.integer(stmt, 0)
+            revision = SQLite.integer(stmt, 1)
+        }
+    }
+    if best >= 0.55 { fail duplicate_error(match_id, revision) }
+}

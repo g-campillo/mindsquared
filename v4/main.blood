@@ -63,6 +63,8 @@ priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, 
         if version == 2 {
             tools.push(get_tool()?)
             tools.push(context_tool()?)
+            tools.push(recent_tool()?)
+            tools.push(overview_tool()?)
         }
         if writable {
             tools.push(save_tool()?)
@@ -91,10 +93,16 @@ priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, 
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    let copying = args.len() == 3 && (args[0] == "migrate" || args[0] == "backup" || args[0] == "restore")
-    let writable = args.len() == 2 && args[0] == "--write"
-    if !copying && !writable && args.len() != 1 {
-        std.sys.Stdio.eprintln("usage: brain-preview [--write] DB | brain-preview migrate|backup|restore SOURCE NEW_DB")
+    if args.len() == 0 || args[0] == "--help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.len() == 0 { 2 } else { 0 }
+    }
+    let cmd = args[0]
+    let copying = args.len() == 3 && (cmd == "migrate" || cmd == "backup" || cmd == "restore")
+    let server = args.len() == 1 || (args.len() == 2 && (cmd == "--write" || cmd == "mcp"))
+    let writable = args.len() == 2 && (cmd == "--write" || cmd == "edit")
+    if !copying && !server && !valid_command(args) {
+        std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     provide { SQLite, std.mem.Arena } {
@@ -113,19 +121,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             return 0
         }
         let version = schema_version(db)
-        if version == 1 && !writable { return serve(db, version, false) }
+        if version == 1 && server && !writable { return serve(db, version, false) }
         if version != 2 {
             std.sys.Stdio.eprintln("Expected a migrated schema v2 database (v1 is read-only)")
             return 1
         }
+        if !server && cmd != "edit" { return command(db, args) }
         validate_store(db, writable) catch {
             QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
         }
         if writable {
-            script(db, "PRAGMA journal_mode=WAL") catch {
+            // Open WAL sidecars before advertising tools. A read-only agent
+            // can connect before this writer has received its first request.
+            script(db, "PRAGMA journal_mode=WAL; SELECT 1 FROM note LIMIT 1") catch {
                 QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
             }
         }
-        serve(db, version, writable)
+        if server { return serve(db, version, writable) }
+        command(db, args)
     }
 }

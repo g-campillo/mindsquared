@@ -28,6 +28,21 @@ async function context(client: Client, args: Input) {
   return { matches, omitted, ids, text };
 }
 
+function countTokens(label: string, baseline: string[], current: string[], offline = false) {
+  if (!process.argv.includes("--tokens")) return;
+  // Warm the local vocabulary on synthetic data first. Private response text
+  // is only passed via stdin to the offline counter; only totals are printed.
+  const counter = Bun.spawnSync(["uv", "run", ...(offline ? ["--offline"] : []),
+    "--no-project", "--with", "tiktoken==0.14.0", "python", "-I", "-c", `
+import json,sys,tiktoken
+enc = tiktoken.get_encoding("o200k_base")
+print(json.dumps([sum(len(enc.encode_ordinary(t)) for t in group) for group in json.load(sys.stdin)]))
+`], { stdin: Buffer.from(JSON.stringify([baseline, current])) });
+  assert.equal(counter.exitCode, 0, "Local token counter failed");
+  const [before, after] = JSON.parse(counter.stdout.toString());
+  console.log(`${label} response tokens (o200k_base): ${before} → ${after}`);
+}
+
 // Report the old labels independently: they include retired answers and a
 // moving "recent" target. Current-answer assertions use the fixtures below.
 export async function measureContext(client: Client) {
@@ -216,19 +231,81 @@ export async function verifyContext(dir: string) {
     const bytes = (items: string[]) => items.reduce((n, s) => n + Buffer.byteLength(s), 0);
     console.log(`Context tasks: ${tasks.length} required answers, search + get vs context: ${bytes(baseline)} → ${bytes(current)} bytes`);
     assert(bytes(current) < bytes(baseline));
-    if (process.argv.includes("--tokens")) {
-      // Only synthetic fixture responses reach this optional local counter.
-      const counter = Bun.spawnSync(["uv", "run", "--no-project", "--with", "tiktoken==0.14.0", "python", "-c", `
-import json,sys,tiktoken
-enc = tiktoken.get_encoding("o200k_base")
-print(json.dumps([sum(len(enc.encode_ordinary(t)) for t in group) for group in json.load(sys.stdin)]))
-`], { stdin: Buffer.from(JSON.stringify([baseline, current])) });
-      assert.equal(counter.exitCode, 0, counter.stderr.toString());
-      const [before, after] = JSON.parse(counter.stdout.toString());
-      console.log(`Synthetic task response tokens (o200k_base): ${before} → ${after}`);
-    }
+    countTokens("Synthetic task", baseline, current);
   } finally {
     await Promise.all([client.close(), v3.close()]);
     db.close();
+  }
+}
+
+// Rehearse one reviewed backfill on another disposable copy. Never apply
+// edits by historical ID alone, or to the source or search parity database.
+export async function verifyCurrent(v3: Client, migrated: string) {
+  const setup = golden.queries.find(q => q.query.includes("new mac"))!;
+  const probes = [
+    { task: setup.query, required: [".local/bin", "brain install"] },
+    { task: "brain import bundle", required: ["brain export", "brain import"] },
+    { task: "brain FTS5 BM25", required: ["SQLite", "FTS5", "BM25"] },
+    { task: "brain doctor", required: ["brain doctor"] },
+  ];
+  const store = `${migrated}.rehearsal`;
+  const copy = Bun.spawnSync([join(import.meta.dir, "brain-preview"), "backup", migrated, store]);
+  assert.equal(copy.exitCode, 0, "Cannot create rehearsal copy");
+  const project = "second-brain";
+  const writer = await connect(store);
+  const db = new Database(store, { readonly: true });
+  try {
+    const rows = db.query(`SELECT id FROM note WHERE project=? AND status='active'
+      AND title LIKE '%SQLite FTS5%' AND title LIKE '%BM25%' AND body LIKE '%brain install%'`).values(project);
+    assert(rows.length === 1, "Current architecture label needs review");
+    const id = Number(rows[0][0]);
+    const baseline: string[] = [], current: string[] = [];
+    let before = 0, retired = 0;
+    for (const { task, required } of probes) {
+      const result = await context(writer, { task, project, k: 1 });
+      if (result.ids[0] === id && required.every(s => result.text.includes(s))) before++;
+      if (setup.expect.includes(result.ids[0]) && !result.matches[0].detailOmitted) retired++;
+      // Give the baseline the correct selection, even when ranked lower.
+      for (const [name, args] of [["brain_search", { query: task, project }], ["brain_get", { id }]] as const) {
+        const response = await v3.callTool({ name, arguments: args });
+        assert(!response.isError);
+        const text = (response.content as { text: string }[])[0].text;
+        assert(name === "brain_search" ? text.includes(`[id ${id} ·`) : required.every(s => text.includes(s)),
+          "Review the v3 reference answer");
+        baseline.push(text);
+      }
+    }
+    // Facts come from this repository, not generated summaries of private prose.
+    await call(writer, "brain_update", { id, expectedRevision: 1, operationId: "current", verify: true,
+      summary: "Installed Brain v3: local Bun binary with SQLite FTS5.",
+      facts: [
+        { kind: "setup", text: "Setting up Brain on a new Mac: bun run build, cp brain ~/.local/bin/brain, then brain install.", source: "README.md" },
+        { kind: "transfer", text: "Run brain export on the old machine, then brain import <bundle.tar.gz> on the new one.", source: "README.md" },
+        { kind: "retrieval", text: "Brain uses SQLite FTS5 with BM25 ranking.", source: "src/search.ts" },
+        { kind: "check", text: "Run brain doctor to check SQLite and the search index.", source: "src/main.ts" },
+      ],
+    });
+    for (const old of setup.expect) {
+      assert(db.query("SELECT 1 FROM note WHERE id=? AND project=? AND status='active' AND title LIKE '%brain%'").get(old, project),
+        "Retired setup labels need review");
+      await call(writer, "brain_update", { id: old, expectedRevision: 1, operationId: `retire-${old}`, archive: true, supersededBy: id });
+    }
+    for (const { task, required } of probes) {
+      const result = await context(writer, { task, project, k: 1 });
+      assert(result.ids[0] === id && required.every(s => result.matches[0].fact?.text.includes(s)),
+        "Reviewed answer missing from first result");
+      current.push(result.text);
+      const all = await context(writer, { task, project });
+      assert(!all.ids.some(n => setup.expect.includes(n)), "Retired guidance leaked after replacement");
+    }
+    assert(!db.query(`SELECT 1 FROM note n JOIN history h ON h.id=n.id
+      WHERE n.body IS NOT h.body OR n.title IS NOT h.title`).get(), "Rehearsal changed original evidence");
+    assert.equal((await context(writer, { task: "quasarquux", project })).ids.length, 0);
+    assert.equal((await context(writer, { task: "recent work", project, k: 1 })).ids[0], id);
+    console.log(`Setup rehearsal: ${before}/${probes.length} → ${probes.length}/${probes.length} complete first answers; retired first answers ${retired} → 0`);
+    countTokens("Setup rehearsal", baseline, current, true);
+  } finally {
+    db.close();
+    await writer.close();
   }
 }

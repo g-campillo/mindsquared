@@ -31,6 +31,7 @@ pub struct Save {
     pub facts: Vec<Fact> = []
     pub depends_on: Vec<i64> = []
     pub supersedes: Option<Target>
+    pub force: bool = false
 }
 
 @derive(std.Json)
@@ -47,6 +48,13 @@ pub struct Update {
     pub verify: bool = false
     pub archive: bool = false
     pub restore_revision: Option<i64>
+    pub body: Option<str>
+    pub r#type: Option<str>
+    pub project: Option<str>
+    pub site: Option<str>
+    pub jira: Option<str>
+    pub tags: Option<Vec<str>>
+    pub superseded_by: Option<i64>
 }
 
 priv fn require(ok: bool, message: str) fails { QueryError } {
@@ -74,24 +82,30 @@ priv fn check_dependencies(db: Database, id: str, links: Vec<i64>)
     require(invalid.is_empty(), "Dependency must exist, be distinct and refer to another note")?
 }
 
-priv fn save(db: Database, args: Save, request: str) -> str
-    needs { SQLite, std.mem.Arena } fails { QueryError } {
-    require(!args.title.trim().is_empty() && !args.summary.trim().is_empty(), "Title and summary are required")?
-    require(TYPES.split(" ").contains(args.r#type), "Unknown note type")?
-    for tag in args.tags {
+priv fn join_tags(tags: Vec<str>) -> str fails { QueryError } {
+    for tag in tags {
         require(!tag.is_empty(), "Empty tag")?
         for c in tag.chars() {
             require(!std.text.is_whitespace(c), "Tags cannot contain whitespace")?
         }
     }
+    std.text.join(tags, " ")
+}
+
+priv fn save(db: Database, args: Save, request: str) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    require(!args.title.trim().is_empty() && !args.summary.trim().is_empty(), "Title and summary are required")?
+    require(TYPES.split(" ").contains(args.r#type), "Unknown note type")?
+    let tags = join_tags(args.tags)?
     check_dependencies(db, "", args.depends_on)?
     let projection = project_facts(args.facts)?
+    if !args.force { check_duplicate(db, args, request, projection)? }
     let id = scalar(db, """
         INSERT INTO note(title,summary,body,type,project,site,jira,source,tags,facts,fact_text,dependencies)
         VALUES(?1->>'title',?1->>'summary',?1->>'body',?1->>'type',?1->>'project',?1->>'site',
                ?1->>'jira',?1->>'source',?2,?1->'facts',?3,?1->'dependsOn')
         RETURNING id
-    """, [request.clone(), std.text.join(args.tags, " "), projection])?
+    """, [request.clone(), tags, projection])?
     if args.supersedes is .Some(old) {
         let changed = scalar(db, """
             UPDATE note SET status='archived',superseded_by=?1,revision=revision+1,
@@ -107,13 +121,21 @@ priv fn update(db: Database, args: Update, request: str) -> str
     needs { SQLite, std.mem.Arena } fails { QueryError } {
     let id = "${args.id}"
     let edit = args.append.is_some() || args.title.is_some() || args.summary.is_some() ||
-               args.facts.is_some() || args.depends_on.is_some()
+               args.facts.is_some() || args.depends_on.is_some() || args.body.is_some() ||
+               args.r#type.is_some() || args.project.is_some() || args.site.is_some() ||
+               args.jira.is_some() || args.tags.is_some()
+    if args.superseded_by is .Some(target) {
+        require(args.archive && target != args.id && scalar(db, """
+            SELECT 1 FROM note WHERE id=?1 AND status='active' AND superseded_by IS NULL
+        """, ["$target"])? == "1", "Use supersededBy with archive and a different active replacement")?
+    }
     if args.restore_revision is .Some(rev) {
         require(!edit && !args.archive && !args.verify, "Restore must be a separate operation")?
         // A restore always creates a new revision. It cannot revive superseded advice.
         let changed = scalar(db, """
-            UPDATE note AS n SET (title,body,summary,facts,fact_text,dependencies,status)=
-                (SELECT title,body,summary,facts,fact_text,dependencies,status FROM revision WHERE id=?1 AND revision=?3),
+            UPDATE note AS n SET (title,body,summary,facts,fact_text,dependencies,status,type,project,site,jira,tags)=
+                (SELECT title,body,summary,facts,fact_text,dependencies,status,type,project,site,jira,tags
+                 FROM revision WHERE id=?1 AND revision=?3),
                 verified_at=NULL,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
             WHERE n.id=?1 AND n.revision=?2 AND n.superseded_by IS NULL
               AND EXISTS(SELECT 1 FROM revision WHERE id=?1 AND revision=?3)
@@ -127,6 +149,8 @@ priv fn update(db: Database, args: Update, request: str) -> str
     if args.append is .Some(value) { require(!value.trim().is_empty(), "Empty append")? }
     if args.title is .Some(value) { require(!value.trim().is_empty(), "Empty title")? }
     if args.summary is .Some(value) { require(!value.trim().is_empty(), "Empty summary")? }
+    if args.r#type is .Some(kind) { require(TYPES.split(" ").contains(kind), "Unknown note type")? }
+    let tags = if args.tags is .Some(values) { join_tags(values)? } else { "" }
     if args.depends_on is .Some(links) { check_dependencies(db, id, links)? }
     let projection = if args.facts is .Some(facts) { project_facts(facts)? } else { "" }
     let changed = scalar(db, """
@@ -135,20 +159,47 @@ priv fn update(db: Database, args: Update, request: str) -> str
             verified_at=CASE WHEN ?1->>'verify' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END,
             status=CASE WHEN ?1->>'archive' THEN 'archived' ELSE status END,
             title=coalesce(?1->>'title',title),summary=coalesce(?1->>'summary',summary),
-            body=CASE WHEN ?1->>'append' IS NULL THEN body
-                      ELSE body || CASE WHEN body='' THEN '' ELSE char(10,10) END || (?1->>'append') END,
+            type=coalesce(?1->>'type',type),project=coalesce(?1->>'project',project),
+            site=coalesce(?1->>'site',site),jira=coalesce(?1->>'jira',jira),
+            tags=CASE WHEN ?1->>'tags' IS NULL THEN tags ELSE ?3 END,
+            superseded_by=coalesce(?1->>'supersededBy',superseded_by),
+            body=coalesce(?1->>'body',body) || CASE WHEN ?1->>'append' IS NULL THEN ''
+                 ELSE CASE WHEN coalesce(?1->>'body',body)='' THEN '' ELSE char(10,10) END || (?1->>'append') END,
             facts=coalesce(?1->>'facts',facts),
             fact_text=CASE WHEN ?1->>'facts' IS NULL THEN fact_text ELSE ?2 END,
             dependencies=coalesce(?1->>'dependsOn',dependencies)
         WHERE id=(?1->>'id') AND revision=(?1->>'expectedRevision') AND status='active'
         RETURNING id
-    """, [request.clone(), projection])?
+    """, [request.clone(), projection, tags])?
     require(!changed.is_empty(), "Note missing, archived or stale; fetch its latest revision")?
     id
 }
 
 // The operation receipt, FTS updates, revisions and any replacement are one commit.
 pub enum Mutation { Save(Save), Update(Update) }
+
+// Preserve the canonical bytes of Phase 2/3 requests. Blood serializes absent
+// options as null; only trim the entire default suffix, never user content.
+priv fn fingerprint(request: str) -> str {
+    let defaults: Vec<str> = [
+        r#","force":false}"#,
+        r#","body":null,"type":null,"project":null,"site":null,"jira":null,"tags":null,"supersededBy":null}"#
+    ]
+    for suffix in defaults {
+        if request.ends_with(suffix) {
+            let prefix = request[0..request.len() - suffix.len()]
+            return std.enc.hex_str(std.crypto.sha256("$prefix}"))
+        }
+    }
+    std.enc.hex_str(std.crypto.sha256(request))
+}
+
+test "Phase 3 operation receipts still match retries" {
+    let save_args = std.json.decode<Save>(r#"{"operationId":"prior","title":"Early receipt","summary":"First version"}"#)?
+    let edit_args = std.json.decode<Update>(r#"{"operationId":"prior-update","id":2,"expectedRevision":1,"append":"extra"}"#)?
+    assert fingerprint(std.json.encode(save_args)) == "32427a70f91d8ae4e575b74c65463eb359eb81b54a95db5f585bdcc209833b74"
+    assert fingerprint(std.json.encode(edit_args)) == "7bdf347957968e9e77785a4f1ba3d6dc7dcf26a8a42eeb5b75f6aa6d1c783f3a"
+}
 
 pub fn write(db: Database, mutation: Mutation) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
     let (key, request) = match mutation {
@@ -157,7 +208,7 @@ pub fn write(db: Database, mutation: Mutation) -> str needs { SQLite, std.mem.Ar
     }
     require(!key.trim().is_empty() && std.text.char_count(key) <= 128, "Supply an operationId of 1 to 128 characters")?
     // Compare retries without persisting a second copy of every submitted body.
-    let fingerprint = std.enc.hex_str(std.crypto.sha256(request))
+    let fingerprint = fingerprint(request)
     script(db, "BEGIN IMMEDIATE")?
     errdefer { let _ = SQLite.exec(db, c"ROLLBACK") }
     let receipt = scalar(db, """

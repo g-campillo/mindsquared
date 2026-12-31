@@ -1,0 +1,90 @@
+namespace brain
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recent {
+    pub n: u64 = 10
+    pub project: str = ""
+    pub site: str = ""
+    pub r#type: str = ""
+    pub tag: str = ""
+    pub structured: bool = false
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Overview {
+    pub structured: bool = false
+}
+
+pub fn recent_tool() -> mcp.Tool fails { mcp.Error } {
+    let types = std.json.encode(TYPES.split(" "))
+    let schema = mcp.Schema.parse("""
+        {"type":"object","additionalProperties":false,"properties":{
+            "n":{"type":"integer","minimum":1,"maximum":50,"default":10},
+            "project":{"type":"string","minLength":1},"site":{"type":"string","minLength":1},
+            "type":{"type":"string","enum":$types},"tag":{"type":"string","minLength":1},
+            "structured":{"type":"boolean","default":false}
+        }}
+    """)?
+    let tool = mcp.Tool.new("brain_recent","Newest active notes with IDs and revisions. Filters are exact.", move schema)
+    mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
+}
+
+pub fn overview_tool() -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse("""
+        {"type":"object","additionalProperties":false,"properties":{"structured":{"type":"boolean","default":false}}}
+    """)?
+    let tool = mcp.Tool.new("brain_overview","Counts by project and type, review backlog and ten most recent active notes.", move schema)
+    mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
+}
+
+pub fn recent(db: Database, args: Recent) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    if args.n < 1 || args.n > 50 { fail QueryError { message: "Expected n between 1 and 50" } }
+    if !args.r#type.is_empty() && !TYPES.split(" ").contains(args.r#type) {
+        fail QueryError { message: "Unknown note type" }
+    }
+    for c in args.tag.chars() {
+        if std.text.is_whitespace(c) { fail QueryError { message: "Supply a single tag" } }
+    }
+    // instr treats %, _ and backslashes literally; pad to whole tags.
+    scalar(db, """
+        SELECT json_object('notes',json_group_array(json_object(
+            'id',id,'revision',revision,'title',title,'type',type,'project',project,'updatedAt',updated_at)))
+        FROM (SELECT id,revision,title,type,project,updated_at FROM note
+              WHERE status='active' AND superseded_by IS NULL
+                AND (?1='' OR project=?1) AND (?2='' OR site=?2) AND (?3='' OR type=?3)
+                AND (?4='' OR instr(' '||lower(tags)||' ',' '||lower(?4)||' ')>0)
+              ORDER BY updated_at DESC,id DESC LIMIT CAST(?5 AS INTEGER))
+    """, [args.project.clone(),args.site.clone(),args.r#type.clone(),args.tag.clone(),"${args.n}"])?
+}
+
+pub fn overview(db: Database) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    scalar(db, """
+        WITH active AS (SELECT * FROM note WHERE status='active' AND superseded_by IS NULL)
+        SELECT json_object(
+            'active',(SELECT count(*) FROM active),
+            'archived',(SELECT count(*) FROM note WHERE status='archived'),
+            'missingSummary',(SELECT count(*) FROM active WHERE summary=''),
+            'needsReview',(SELECT count(*) FROM active WHERE coalesce(julianday(coalesce(verified_at,updated_at)),0)<julianday('now','-180 days')),
+            'byType',(SELECT json_group_object(type,n) FROM (SELECT type,count(*) n FROM active GROUP BY type ORDER BY n DESC,type)),
+            'byProject',(SELECT json_group_object(project,n) FROM (SELECT project,count(*) n FROM active WHERE project IS NOT NULL GROUP BY project ORDER BY n DESC,project)),
+            'recent',(SELECT json_group_array(json_object('id',id,'revision',revision,'title',title,'project',project))
+                FROM (SELECT id,revision,title,project FROM active ORDER BY updated_at DESC,id DESC LIMIT 10)))
+    """, [])?
+}
+
+// Read-only queue for agent review. The revision is the concurrency guard for
+// a later, separately authorized update. Never synthesize verification dates.
+pub fn review(db: Database, after: i64) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
+    scalar(db, """
+        SELECT json_object('notes',json_group_array(json_object(
+            'id',id,'revision',revision,'project',project,'title',title,
+            'missingSummary',json(iif(summary='','true','false')),
+            'needsReview',json(iif(stale,'true','false')))))
+        FROM (SELECT id,revision,project,title,summary,
+                coalesce(julianday(coalesce(verified_at,updated_at)),0)<julianday('now','-180 days') AS stale
+              FROM note WHERE id>CAST(?1 AS INTEGER) AND status='active' AND superseded_by IS NULL
+                AND (summary='' OR stale) ORDER BY id LIMIT 25)
+    """, ["$after"])?
+}

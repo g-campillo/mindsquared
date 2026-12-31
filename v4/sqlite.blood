@@ -11,6 +11,7 @@ pub struct Stage { priv raw: u64 }
 
 pub extern service SQLite {
     fn open(path: std.ffi.CStr, writable: i32) -> Option<Database> = "brain_open"
+    fn clone_db(db: Database) -> Option<Database> = "brain_clone"
     fn stage(db: Database, dest: std.ffi.CStr) -> Option<Stage> = "brain_stage"
     fn stage_db(stage: Stage) -> Database = "brain_stage_db"
     fn discard(stage: Stage) = "brain_discard"
