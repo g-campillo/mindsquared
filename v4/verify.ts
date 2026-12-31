@@ -14,6 +14,7 @@ import { saveNote, updateNote } from "../src/notes.ts";
 import { score, type Probe } from "../eval/score.ts";
 import golden from "../eval/golden.json";
 import { roundTrip, verifyWrites } from "./verify-storage.ts";
+import { verifyContext, measureContext } from "./verify-context.ts";
 
 const binary = join(import.meta.dir, "brain-preview");
 const tool = "brain_search";
@@ -40,7 +41,7 @@ async function compare(path: string, queries: Args[], corpus: boolean, migrated 
     await original.connect(client);
     await preview.connect(new StdioClientTransport({ command: binary, args: [migrated] }));
     const { tools } = await preview.listTools();
-    assert.deepEqual(tools.map(t => t.name), migrated === path ? [tool] : [tool, "brain_get"]);
+    assert.deepEqual(tools.map(t => t.name), migrated === path ? [tool] : [tool, "brain_get", "brain_context"]);
     assert.equal(tools[0].annotations?.readOnlyHint, true);
     assert.deepEqual(tools[0].inputSchema.required, ["query"]);
     for (const args of [{}, { query: 1 }, { query: "abc", k: 0 }, { query: "abc", k: 26 },
@@ -72,6 +73,7 @@ async function compare(path: string, queries: Args[], corpus: boolean, migrated 
       const metrics = score(probes);
       console.log(metrics);
       assert(metrics["recall@3"] >= golden.gate["recall@3"] && metrics["recall@5"] >= golden.gate["recall@5"], "Current corpus missed the historical retrieval gate");
+      await measureContext(preview);
     }
   } finally {
     await Promise.all([original.close(), preview.close()]);
@@ -114,6 +116,7 @@ try {
     { query: "vpn", project: "' OR 1=1 --" }, { query: "dns", k: 25 },
   ], false);
   await verifyWrites(dir);
+  await verifyContext(dir);
   if (process.argv.includes("--corpus")) {
     const snapshot = join(dir, "snapshot.db");
     const source = new Database(dbPath(), { readonly: true });

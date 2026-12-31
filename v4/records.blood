@@ -1,21 +1,32 @@
 namespace brain
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
 pub struct Get {
     pub id: i64
     pub revision: Option<i64>
     pub detail: str = "summary"
+    pub fact_index: Option<u64>
+    pub fact_kind: Option<str>
+    pub section: Option<str>
+    pub budget_tokens: Option<u64>
+    pub structured: bool = false
 }
 
 pub fn get_tool() -> mcp.Tool fails { mcp.Error } {
     let schema = mcp.Schema.parse("""
         {"type":"object","required":["id"],"additionalProperties":false,"properties":{
             "id":{"type":"integer"},"revision":{"type":"integer","minimum":1},
-            "detail":{"type":"string","enum":["summary","facts","full"],"default":"summary"}
+            "detail":{"type":"string","enum":["summary","facts","excerpt","full"],"default":"summary"},
+            "factIndex":{"type":"integer","minimum":0,"description":"Zero-based index in this revision."},
+            "factKind":{"type":"string","minLength":1,"description":"Exact kind, in stored order."},
+            "section":{"type":"string","minLength":1,"description":"Heading text in original evidence."},
+            "budgetTokens":{"type":"integer","minimum":128,"maximum":16384,
+              "description":"One UTF-8 byte per token. Only excerpt mode shortens evidence."},
+            "structured":{"type":"boolean","default":false,"description":"Return only structuredContent."}
         }}
     """)?
-    let tool = mcp.Tool.new("brain_get", "Read a note or historical revision. Request full for original evidence and legacy notes.", move schema)
+    let tool = mcp.Tool.new("brain_get", "Read current or historical evidence. Select a fact by index or kind, an excerpt by section, or full for all evidence.", move schema)
     mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
 }
 
@@ -54,29 +65,61 @@ pub fn update_tool() -> mcp.Tool fails { mcp.Error } {
 
 // Always expose the current status and replacement, even on historical reads.
 priv fn get(db: Database, args: Get) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
-    if args.detail != "summary" && args.detail != "facts" && args.detail != "full" {
-        fail QueryError { message: "Expected detail summary, facts or full" }
+    let select_fact = args.fact_index.is_some() || args.fact_kind.is_some()
+    let extract = args.detail == "excerpt" || args.section.is_some()
+    if (args.fact_index.is_some() && args.fact_kind.is_some()) || (extract && select_fact) ||
+       (select_fact && args.detail != "facts" && args.detail != "summary") ||
+       (extract && args.detail != "excerpt" && args.detail != "summary") {
+        fail QueryError { message: "Choose one fact selector or one excerpt; omit detail for automatic selection" }
+    }
+    if args.detail != "summary" && args.detail != "facts" && args.detail != "full" && !extract {
+        fail QueryError { message: "Expected detail summary, facts, excerpt or full" }
+    }
+    if args.fact_kind is .Some(kind) {
+        if kind.trim().is_empty() { fail QueryError { message: "Expected a fact kind" } }
+    }
+    if args.section is .Some(name) {
+        if name.trim().is_empty() { fail QueryError { message: "Expected a section heading" } }
+    }
+    if args.budget_tokens is .Some(limit) {
+        if limit < 128 || limit > 16384 { fail QueryError { message: "Expected budgetTokens 128–16384" } }
     }
     let revision = if args.revision is .Some(r) { "$r" } else { "" }
+    let index = if args.fact_index is .Some(i) { "$i" } else { "" }
+    let detail = if select_fact { "selected" } else if extract { "excerpt" } else { args.detail.clone() }
     let result = scalar(db, """
-        SELECT json_patch(
+        WITH selected AS (SELECT r.body, json_patch(
             json_object('id',r.id,'revision',r.revision,'currentRevision',n.revision,
-                'status',n.status,'supersededBy',n.superseded_by,'verifiedAt',r.verified_at,
+                'status',n.status,'supersededBy',n.superseded_by,'verifiedAt',r.verified_at,'updatedAt',r.updated_at,
                 'title',r.title,'type',r.type,'project',r.project,'summary',nullif(r.summary,''),
                 'dependsOn',json(r.dependencies),'factCount',json_array_length(r.facts),
                 'hasEvidence',json(CASE WHEN r.body='' THEN 'false' ELSE 'true' END)),
             CASE ?3 WHEN 'full' THEN json_object('body',r.body,'facts',json(r.facts),'source',r.source,
                 'tags',r.tags,'site',r.site,'jira',r.jira,'createdAt',r.created_at,
-                'updatedAt',r.updated_at,'revisionStatus',r.status)
-            WHEN 'facts' THEN json_object('facts',json(r.facts)) ELSE '{}' END)
+                'revisionStatus',r.status)
+            WHEN 'selected' THEN json_object('facts',(
+                SELECT json_group_array(json(value) ORDER BY key) FROM json_each(r.facts)
+                WHERE (?4<>'' AND key=CAST(?4 AS INTEGER)) OR (?5<>'' AND value->>'kind'=?5)))
+            WHEN 'excerpt' THEN json_object('summary',NULL)
+            WHEN 'facts' THEN json_object('facts',json(r.facts)) ELSE '{}' END) AS meta
         FROM note n JOIN revision r ON r.id=n.id
-        WHERE n.id=?1 AND r.revision=coalesce(nullif(?2,''),n.revision)
-    """, ["${args.id}", revision, args.detail.clone()])?
+        WHERE n.id=?1 AND r.revision=coalesce(nullif(?2,''),n.revision))
+        SELECT CASE WHEN ?3='excerpt' THEN json_object('meta',json(meta),'body',body) ELSE meta END FROM selected
+    """, ["${args.id}", revision, detail, index, (args.fact_kind ?? "").clone()])?
     if result.is_empty() { fail QueryError { message: "Note or revision not found" } }
+    if extract { return excerpt(result, args.section ?? "", args.budget_tokens ?? 2048)? }
+    if args.budget_tokens is .Some(limit) {
+        if result.len() > limit { fail QueryError { message: "Result exceeds budget. Select one fact, use excerpt or raise budgetTokens." } }
+    }
     result
 }
 
-pub fn handle_record(db: Database, call: mcp.Tool.Call, writable: bool) -> mcp.Tool.Result needs { SQLite } {
+priv fn response(move json: str, structured: bool) -> mcp.Tool.Result fails { mcp.Error } {
+    if !structured { return mcp.Tool.Result.text(move json) }
+    mcp.Tool.Result { content: [], structured: .Some(mcp.JsonValue.parse(json)?) }
+}
+
+pub fn handle_record(db: Database, pattern: regex.Matcher, call: mcp.Tool.Call, writable: bool) -> mcp.Tool.Result needs { SQLite } {
     provide { std.mem.Arena } {
         try {
             // Option fields normally treat null as omission. Never silently
@@ -87,14 +130,24 @@ pub fn handle_record(db: Database, call: mcp.Tool.Call, writable: bool) -> mcp.T
                     return mcp.Tool.Result.error("Omit unused fields instead of supplying null")
                 }
             }
-            let json = match call.name {
-                "brain_get" => get(db, call.decode<Get>()?)?,
-                "brain_save" if writable => write(db, .Save(call.decode<Save>()?))?,
-                "brain_update" if writable => write(db, .Update(call.decode<Update>()?))?,
-                _ => return mcp.Tool.Result.error("Tool unavailable in this mode"),
+            match call.name {
+                "brain_get" => {
+                    let args = call.decode<Get>()?
+                    response(get(db, args)?, args.structured)?
+                }
+                "brain_context" => {
+                    let args = call.decode<Context>()?
+                    if args.project.trim().is_empty() && std.json.Cursor.new(call.arguments_raw).get_field("project")?.is_some() {
+                        return mcp.Tool.Result.error("Supply a project slug or omit project")
+                    }
+                    response(context(db, pattern, args)?, args.structured)?
+                }
+                "brain_save" if writable => mcp.Tool.Result.text(write(db, .Save(call.decode<Save>()?))?),
+                "brain_update" if writable => mcp.Tool.Result.text(write(db, .Update(call.decode<Update>()?))?),
+                _ => mcp.Tool.Result.error("Tool unavailable in this mode"),
             }
-            mcp.Tool.Result.text(move json)
         } catch {
+            mcp.Error { .. } => mcp.Tool.Result.error("Cannot encode structured response")
             std.json.Bad { .. } => mcp.Tool.Result.error("Arguments do not match this tool schema")
             QueryError { message } => mcp.Tool.Result.error(move message)
         }

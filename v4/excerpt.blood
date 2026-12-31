@@ -1,0 +1,94 @@
+namespace brain
+
+// Keep the original byte ranges, including CRLF and indenting. Header-like
+// lines in fenced or indented code must never start or end a section.
+priv fn section(body: str, name: str) -> str fails { QueryError } {
+    if name.is_empty() { return body.clone() }
+    let wanted = std.text.lower(name.trim())
+    let start: u64 = 0
+    let end = body.len()
+    let depth: u64 = 0
+    let at: u64 = 0
+    let fence = ""
+    while at < body.len() {
+        let offset = at
+        let newline = body.find_from("\n", at) ?? body.len()
+        at = newline + 1
+        let raw = body[offset..newline]
+        if raw.starts_with("    ") || raw.starts_with("\t") { continue }
+        let line = raw.trim()
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let n: u64 = 3
+            while n < line.len() && line.byte(n) == line.byte(0) { n += 1 }
+            if fence.is_empty() {
+                fence = line[0..n].clone()
+            } else if line.starts_with(fence) && n == line.len() {
+                fence = ""
+            }
+            continue
+        }
+        if !fence.is_empty() || !line.starts_with("#") { continue }
+        let level: u64 = 1
+        while level < line.len() && line.byte(level) == '#' { level += 1 }
+        if level > 6 || level == line.len() || !std.text.is_ascii_space(line.byte(level)) { continue }
+        if level <= depth && end == body.len() { end = offset }
+        if std.text.lower(line[level..line.len()].trim()) == wanted {
+            if depth != 0 { fail QueryError { message: "Ambiguous heading; request the full evidence" } }
+            start = offset
+            depth = level
+        }
+    }
+    if depth == 0 { fail QueryError { message: "Section heading not found" } }
+    body[start..end].clone()
+}
+
+// Bound the encoded JSON, including escapes. Never split a UTF-8 scalar.
+priv fn clip(meta: str, text: str, budget: u64) -> str fails { QueryError } {
+    let base = meta[0..meta.len() - 1]
+    let head = "$base,\"excerpt\":"
+    let tail = ",\"truncated\":false}"
+    if head.len() + tail.len() + 2 > budget {
+        fail QueryError { message: "Budget too small for note metadata; raise budgetTokens" }
+    }
+    let room = budget - head.len() - tail.len()
+    let low: u64 = 0
+    let high = std.num.min(text.len(), room)
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let prefix = text[0..text.floor_char_boundary(mid)]
+        if std.json.encode(prefix).len() <= room { low = mid } else { high = mid - 1 }
+    }
+    let stop = text.floor_char_boundary(low)
+    let encoded = std.json.encode(text[0..stop])
+    if stop < text.len() { return "$head$encoded,\"truncated\":true}" }
+    "$head$encoded$tail"
+}
+
+pub fn excerpt(result: str, heading: str, budget: u64) -> str fails { QueryError } {
+    try {
+        let row = std.json.Cursor.new(result)
+        let meta = std.text.from_utf8_slice(row.field("meta")?.raw()?)?
+        let body = row.field("body")?.as_str()?
+        clip(meta, section(body, heading)?, budget)?
+    } catch {
+        std.json.Bad { .. } => fail QueryError { message: "Invalid excerpt data" }
+        std.Malformed { .. } => fail QueryError { message: "Invalid UTF-8 metadata" }
+        _ => ?
+    }
+}
+
+test "sections preserve nested headings, line endings and fenced examples" {
+    let raw = "## Fix\r\n~~~~\r\n## Skip\r\n~~~\r\n## Example\r\n~~~~\r\n### Check\r\nok\r\n"
+    let body = "# Start\r\n${raw}## Next\r\n"
+    assert section(body, "fix")? == raw
+    assert (try section(body, "Skip")).is_err()
+    assert (try section("## Same\n## Same", "Same")).is_err()
+}
+
+test "excerpt budget covers JSON escapes and Unicode" {
+    let clipped = clip("{\"id\":5}", "雪☃\"\\\r\nabcdef", 49)?
+    assert clipped.len() <= 49
+    let cursor = std.json.Cursor.new(clipped)
+    assert cursor.field("truncated")?.as_bool()?
+    assert cursor.field("excerpt")?.as_str()?.starts_with("雪")
+}

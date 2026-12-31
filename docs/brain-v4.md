@@ -5,7 +5,8 @@
 The preview implements `brain_search` over MCP stdio. It requires an explicit
 path to a trusted database and opens it read-only by default. Schema v1
 supports search only. [Milestone 2](#milestone-2-storage-and-safe-writes)
-adds a separate v4 store with opt-in writes. The installed Bun service
+adds a separate v4 store with opt-in writes. [Milestone 3](#milestone-3-task-context)
+adds project-aware retrieval on that store. The installed Bun service
 continues to own the live database.
 
 ### Reproduce the comparison
@@ -132,6 +133,7 @@ Example tool arguments:
 - `summary` (default): identity, scope, revision, summary, verification and
   dependencies. Imported notes start with a null summary and retain their body.
 - `facts`: adds the ordered facts.
+- `excerpt`: returns bounded original evidence with a `truncated` flag.
 - `full`: includes evidence, facts, dates and metadata.
 
 Historical reads include current status, `currentRevision` and `supersededBy`
@@ -170,24 +172,91 @@ from old prose. It does not yet support v3 near-duplicate prompts, all metadata
 edits, recent/overview tools, or Markdown and tar imports. Keep v3 available
 for legacy transfers.
 
-## Proposed next milestones
+## Milestone 3: task context
 
-### 3. Retrieve only the needed detail
+Use `brain_context` to find evidence for a task on a migrated store. It works
+in both read-only and write modes. `brain_search` retains v3 ranking for
+keyword lookup and compatibility checks.
 
-Extend `brain_get` to select individual facts and bound excerpts. Until a record
-has reviewed facts, expose the original text and clearly label any excerpt.
-Use headings as boundaries only outside fenced code. Preserve references and
-warn about supersession even in the shortest response. Expose verification
-time separately from edit time. Favor verified, applicable records; retain
-history on explicit request.
+```json
+{"name":"brain_context","arguments":{"task":"vpn routing failure","project":"atlas","k":3,"budgetTokens":1500}}
+```
 
-Build `brain_context` around a task, optional project and response budget.
-Rank project matches first where appropriate, label cross-project evidence,
-deduplicate by memory ID, and indicate what was omitted. Keep exact filters
-strict. Provide structured results for clients that consume them, and check
-whether clients inject both text and structured data into model context.
+`matches` contains at most `k` distinct current records (default 5, range
+1–10). Each can include a matching fact and its zero-based index, a summary,
+or a labeled excerpt. `detailOmitted` means the client should fetch the ID
+before acting. `omitted` counts additional eligible records beyond the limit
+or budget. An empty list with zero omitted means no qualifying evidence.
 
-### 4. Quality and cutover
+### Scope, ranking and age
+
+- `project` limits evidence to an exact slug, including each step in a
+  replacement chain. Omit it for global search. `includeOtherProjects: true`
+  opts into additional results labeled `scope: "other"` after local results.
+  These filters guide retrieval; the local database remains a single trust domain.
+- Use distinctive terms (up to 64). FTS5 must match both terms of a two-term
+  request, otherwise at least half the terms rounded up. Complete matches
+  precede partial matches. Within each group, prefer recently verified
+  records, then unverified records, then records due for review. BM25 ranks
+  peers. `recent` or `latest` prioritizes edit time within the group. For
+  activity without keywords, use `task: "recent work"` with a project.
+- A match on archived advice can lead to an active replacement. Intermediate
+  notes stay hidden, even across multiple revisions. `match: "replacement"`
+  signals that the match came through that link.
+- The preview sets `freshness: "review"` after 180 days from verification
+  or, if unverified, from the last edit. It withholds titles and advice for
+  those records. This is a review heuristic. Newer unverified notes can
+  still be obsolete, especially after an import without replacement links.
+  Use `brain_get` to inspect the evidence and precise dates.
+
+### Selective reads
+
+```json
+{"name":"brain_get","arguments":{"id":42,"revision":2,"factIndex":0}}
+```
+
+```json
+{"name":"brain_get","arguments":{"id":42,"factKind":"verification"}}
+```
+
+```json
+{"name":"brain_get","arguments":{"id":42,"section":"Recovery","budgetTokens":1200}}
+```
+
+Choose one selector. `factKind` matches exactly and preserves order. An
+unmatched selector returns an empty facts array. `section` matches a unique
+hash-prefixed heading by text, ignoring case, and includes its subsections.
+The scanner skips indented code and fenced examples with backticks or tildes.
+Missing and ambiguous headings return errors. Excerpts preserve the original
+line endings. If `truncated` is true, fetch more before using a partial command.
+
+`budgetTokens` accepts 128–16,384. Context and excerpts default to 2,048.
+For a conservative limit across byte-level tokenizers, the server charges
+one token per UTF-8 byte of serialized result JSON, including escapes and
+metadata. The MCP envelope and client formatting are outside this limit.
+Actual token usage is usually lower. A budgeted full or fact read fails
+when oversized so the caller can request a smaller selection.
+
+`brain_get` and `brain_context` return JSON text by default. For clients
+that read MCP `structuredContent`, pass `structured: true`. This returns
+the object once, with an empty text content array. Both paths are tested
+through the TypeScript MCP SDK.
+
+### Evaluation
+
+`bun run v4:verify` checks project isolation, stale and superseded advice,
+unknown topics, recent work, fact selection, response limits and sections.
+Three synthetic runbook tasks require specific answers. They compare one
+context call with v3 search plus a fetch of the correct result. To count
+their response tokens locally with `o200k_base`, use `bun run v4:verify --tokens`
+(`uv` downloads `tiktoken` and its vocabulary on first use). Only synthetic
+data goes to the optional counter.
+
+With `--corpus`, historical context metrics are reported separately from
+the search parity gate. The historical labels measure retrieval. Check the
+age and applicability of advice separately.
+
+## Proposed milestone 4: quality and cutover
 
 Keep the original compatibility suite. Add reviewed cases for current setup,
 obsolete advice, project ambiguity, recent work, unknown topics and multi-step

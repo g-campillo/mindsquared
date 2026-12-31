@@ -60,7 +60,10 @@ priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, 
     try {
         let pattern = word_pattern()?
         let tools: Vec<mcp.Tool> = [search_tool()?]
-        if version == 2 { tools.push(get_tool()?) }
+        if version == 2 {
+            tools.push(get_tool()?)
+            tools.push(context_tool()?)
+        }
         if writable {
             tools.push(save_tool()?)
             tools.push(update_tool()?)
@@ -73,7 +76,7 @@ priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, 
                 let result = if call.name == "brain_search" {
                     handle(db, pattern, call)
                 } else {
-                    handle_record(db, call, writable)
+                    handle_record(db, pattern, call, writable)
                 }
                 let _ = session.reply_tool(call.id, move result)
             }
