@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 292" width="1120" height="292" role="img" aria-labelledby="title desc">
+  <title id="title">Brain — Local memory for AI agents</title>
+  <desc id="desc">Two mirrored networks of connected dots form the outline of a brain.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".25">
+      <stop stop-color="#0c1224"/>
+      <stop offset="1" stop-color="#10233b"/>
+    </linearGradient>
+    <radialGradient id="aura">
+      <stop stop-color="#208e92" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#208e92" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.1" fill="#99d3ff" opacity=".19"/>
+    </pattern>
+    <g id="hemisphere" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke-width="4" d="M-10 74V-81a28 28 0 0 0-55-7 36 36 0 0 0-37 39 40 40 0 0 0-18 64 39 39 0 0 0 36 52 37 37 0 0 0 74 7Z"/>
+      <path stroke-width="3" d="M-10-38h-30l-21-21v-29M-102-49l20 20v21h-20M-10 2h-29l-27 27h-22l-16 16M-10 67h-26l-18-18M-82-8l16 16v21M-84 67h12l13 13"/>
+      <g fill="#10233b" stroke-width="3">
+        <circle cx="-61" cy="-59" r="6"/>
+        <circle cx="-82" cy="-8" r="6"/>
+        <circle cx="-39" cy="2" r="6"/>
+        <circle cx="-66" cy="29" r="6"/>
+        <circle cx="-36" cy="67" r="6"/>
+      </g>
+      <g fill="currentColor" stroke="none">
+        <circle cx="-39" cy="-72" r="5"/>
+        <circle cx="-102" cy="-8" r="4"/>
+        <circle cx="-54" cy="49" r="4"/>
+        <circle cx="-59" cy="80" r="4"/>
+      </g>
+    </g>
+  </defs>
+  <rect width="1120" height="292" rx="20" fill="url(#night)"/>
+  <rect x="526" y="6" width="584" height="280" fill="url(#dots)"/>
+  <ellipse cx="832" cy="146" rx="286" ry="146" fill="url(#aura)"/>
+  <g font-family="Inter, Helvetica Neue, Arial, sans-serif">
+    <text x="66" y="150" fill="#f4f9ff" font-size="112" font-weight="700" letter-spacing="-5">Brain</text>
+    <text x="72" y="212" fill="#b7d3e8" font-size="34">Local memory for AI agents</text>
+  </g>
+  <g transform="translate(832 146)">
+    <g fill="none" stroke-width="2" stroke-dasharray="3 7" opacity=".5">
+      <path stroke="#73ead2" d="M-282 0h88l44-44h42M-260 72h76l28-28h40M-210-96h72l24 24h19"/>
+      <path stroke="#91bfff" d="M282 0h-88l-44 44h-42M260-72h-76l-28 28h-40M210 96h-72l-24-24H95"/>
+    </g>
+    <use href="#hemisphere" color="#73ead2"/>
+    <use href="#hemisphere" transform="scale(-1 1)" color="#91bfff"/>
+    <g fill="#ffd58c">
+      <circle cx="-194" r="5"/>
+      <circle cx="194" r="5"/>
+      <circle cx="-39" cy="2" r="4"/>
+      <circle cx="61" cy="-59" r="4"/>
+    </g>
+  </g>
+</svg>
