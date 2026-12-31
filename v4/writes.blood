@@ -63,7 +63,7 @@ priv fn require(ok: bool, message: str) fails { QueryError } {
 
 // FTS5 reads its external content from a nested SQLite statement. Keep
 // json_each out of that view: macOS SQLite can fail to resolve the module there.
-priv fn project_facts(facts: Vec<Fact>) -> str fails { QueryError } {
+pub fn project_facts(facts: Vec<Fact>) -> str fails { QueryError } {
     let text = ""
     for fact in facts {
         require(!fact.kind.trim().is_empty() && !fact.text.trim().is_empty(), "Facts require kind and text")?
@@ -92,14 +92,24 @@ priv fn join_tags(tags: Vec<str>) -> str fails { QueryError } {
     std.text.join(tags, " ")
 }
 
-priv fn save(db: Database, args: Save, request: str) -> str
+priv fn save(db: Database, args: Save, request: str) -> (str, str)
     needs { SQLite, std.mem.Arena } fails { QueryError } {
     require(!args.title.trim().is_empty() && !args.summary.trim().is_empty(), "Title and summary are required")?
     require(TYPES.split(" ").contains(args.r#type), "Unknown note type")?
     let tags = join_tags(args.tags)?
     check_dependencies(db, "", args.depends_on)?
     let projection = project_facts(args.facts)?
-    if !args.force { check_duplicate(db, args, request, projection)? }
+    let hint = "{}"
+    if !args.force {
+        let candidate = compare_save(db, args, request, projection)?
+        let action = decision(candidate)
+        if action == "duplicate" {
+            fail QueryError { message: "Possible duplicate: id ${candidate.id} revision ${candidate.revision}. Read it, then update, supersede or use force:true for a separate finding." }
+        }
+        if action == "related" {
+            hint = "{\"possiblyRelated\":{\"id\":${candidate.id},\"revision\":${candidate.revision}}}"
+        }
+    }
     let id = scalar(db, """
         INSERT INTO note(title,summary,body,type,project,site,jira,source,tags,facts,fact_text,dependencies)
         VALUES(?1->>'title',?1->>'summary',?1->>'body',?1->>'type',?1->>'project',?1->>'site',
@@ -114,7 +124,7 @@ priv fn save(db: Database, args: Save, request: str) -> str
         """, [id.clone(), "${old.id}", "${old.expected_revision}"])?
         require(!changed.is_empty(), "Superseded note missing, archived or stale; fetch its latest revision")?
     }
-    id
+    (id, hint)
 }
 
 priv fn update(db: Database, args: Update, request: str) -> str
@@ -219,15 +229,15 @@ pub fn write(db: Database, mutation: Mutation) -> str needs { SQLite, std.mem.Ar
         script(db, "COMMIT")?
         return receipt
     }
-    let id = match mutation {
+    let (id, hint) = match mutation {
         .Save(args) => save(db, args, request)?,
-        .Update(args) => update(db, args, request)?,
+        .Update(args) => (update(db, args, request)?, "{}"),
     }
     let result = scalar(db, """
         INSERT INTO operation(operation_id,fingerprint,result)
-        SELECT ?1,?2,json_object('id',id,'revision',revision,'status',status) FROM note WHERE id=?3
+        SELECT ?1,?2,json_patch(json_object('id',id,'revision',revision,'status',status),?4) FROM note WHERE id=?3
         RETURNING result
-    """, [key, fingerprint, id])?
+    """, [key, fingerprint, id, hint])?
     require(!result.is_empty(), "Failed to record operation")?
     script(db, "COMMIT")?
     result

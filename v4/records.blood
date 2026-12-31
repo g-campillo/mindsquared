@@ -9,7 +9,9 @@ pub struct Get {
     pub fact_index: Option<u64>
     pub fact_kind: Option<str>
     pub section: Option<str>
+    pub around: Option<str> = .None
     pub budget_tokens: Option<u64>
+    pub related: bool = false
     pub structured: bool = false
 }
 
@@ -21,12 +23,14 @@ pub fn get_tool() -> mcp.Tool fails { mcp.Error } {
             "factIndex":{"type":"integer","minimum":0,"description":"Zero-based index in this revision."},
             "factKind":{"type":"string","minLength":1,"description":"Exact kind, in stored order."},
             "section":{"type":"string","minLength":1,"description":"Heading text in original evidence."},
+            "around":{"type":"string","minLength":1,"description":"Bounded excerpt around first literal occurrence in the body (ASCII case-insensitive)."},
+            "related":{"type":"boolean","description":"Include cited active IDs and current inbound links."},
             "budgetTokens":{"type":"integer","minimum":128,"maximum":16384,
               "description":"One UTF-8 byte per token. Only excerpt mode shortens evidence."},
             "structured":{"type":"boolean","default":false,"description":"Return only structuredContent."}
         }}
     """)?
-    let tool = mcp.Tool.new("brain_get", "Read current or historical evidence. Select a fact by index or kind, an excerpt by section, or full for all evidence.", move schema)
+    let tool = mcp.Tool.new("brain_get", "Read current or historical evidence. Select facts by index or kind. Use around for an exact phrase or section for a heading. Use full only when necessary.", move schema)
     mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
 }
 
@@ -69,7 +73,12 @@ pub fn update_tool() -> mcp.Tool fails { mcp.Error } {
 // Always expose the current status and replacement, even on historical reads.
 pub fn get(db: Database, args: Get) -> str needs { SQLite, std.mem.Arena } fails { QueryError } {
     let select_fact = args.fact_index.is_some() || args.fact_kind.is_some()
-    let extract = args.detail == "excerpt" || args.section.is_some()
+    let extract = args.detail == "excerpt" || args.section.is_some() || args.around.is_some()
+    if args.around is .Some(term) {
+        if term.trim().is_empty() || args.section.is_some() {
+            fail QueryError { message: "Supply one nonempty search phrase or section" }
+        }
+    }
     if (args.fact_index.is_some() && args.fact_kind.is_some()) || (extract && select_fact) ||
        (select_fact && args.detail != "facts" && args.detail != "summary") ||
        (extract && args.detail != "excerpt" && args.detail != "summary") {
@@ -110,7 +119,14 @@ pub fn get(db: Database, args: Get) -> str needs { SQLite, std.mem.Arena } fails
         SELECT CASE WHEN ?3='excerpt' THEN json_object('meta',json(meta),'body',body) ELSE meta END FROM selected
     """, ["${args.id}", revision, detail, index, (args.fact_kind ?? "").clone()])?
     if result.is_empty() { fail QueryError { message: "Note or revision not found" } }
-    if extract { return excerpt(result, args.section ?? "", args.budget_tokens ?? 2048)? }
+    if args.related {
+        if extract { fail QueryError { message: "Use related with summary, facts or full" } }
+        let rev = scalar(db, "SELECT ?1->>'revision'", [result.clone()])?
+        let links = related(db, args.id, rev)?
+        let base = result[0..result.len() - 1].clone()
+        result = "$base,\"related\":$links}"
+    }
+    if extract { return excerpt(result, args.section ?? "", args.around ?? "", args.budget_tokens ?? 2048)? }
     if args.budget_tokens is .Some(limit) {
         if result.len() > limit { fail QueryError { message: "Result exceeds budget. Select one fact, use excerpt or raise budgetTokens." } }
     }

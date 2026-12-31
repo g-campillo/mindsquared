@@ -8,6 +8,7 @@ pub struct Context {
     pub include_other_projects: bool = false
     pub budget_tokens: u64 = 2048
     pub k: u64 = 5
+    pub detail: str = "compact"
     pub structured: bool = false
 }
 
@@ -20,11 +21,13 @@ pub fn context_tool() -> mcp.Tool fails { mcp.Error } {
             "budgetTokens":{"type":"integer","minimum":128,"maximum":16384,"default":2048,
               "description":"Conservative ceiling: each UTF-8 byte of result JSON costs one token."},
             "k":{"type":"integer","minimum":1,"maximum":10,"default":5},
+            "detail":{"type":"string","enum":["compact","facts"],"default":"compact",
+              "description":"Use facts for multi-step questions: include the summary and ordered facts when they fit."},
             "structured":{"type":"boolean","default":false,"description":"Only structuredContent; no text fallback."}
         }}
     """)?
     let tool = mcp.Tool.new("brain_context",
-        "Find current evidence for a task. Prefer specific terms. Use 'recent work' with a project for updates. Check freshness and follow IDs with brain_get.",
+        "Start here for project tasks. Use distinctive terms and the exact project. Check freshness. Fetch more only for missing evidence.",
         move schema)
     mcp.Tool.with_annotations(move tool, mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
 }
@@ -57,9 +60,12 @@ priv const CANDIDATES: str = """
         FROM paths GROUP BY id
     ),
     ranked AS MATERIALIZED (
+        -- Avoid generating snippets for every hit on a common word. Reviewed
+        -- records use their authored text and never consume a snippet.
         SELECT note_fts.rowid AS id,bm25(note_fts,10.0,5.0,1.0) AS score,
-               snippet(note_fts,2,'','','…',32) AS excerpt
-        FROM note_fts WHERE note_fts MATCH ?6
+               CASE WHEN n.summary='' THEN snippet(note_fts,2,'','','…',32) END AS excerpt
+        FROM note_fts JOIN note n ON n.id=note_fts.rowid
+        WHERE note_fts MATCH ?6 AND note_fts.rowid IN (SELECT id FROM best)
     ),
     candidates AS (
         SELECT n.id,n.title,n.project,n.revision,n.verified_at,n.updated_at,n.facts,n.summary,
@@ -103,13 +109,14 @@ priv const CANDIDATES: str = """
          GROUP BY f.key ORDER BY count(*) DESC,f.key LIMIT 1),
         json_object('id',id,'revision',revision,'freshness',freshness,
           'scope',CASE WHEN outside THEN 'other' WHEN ?3='' THEN 'global' ELSE 'project' END,
-          'detailOmitted',json('true'))
+          'detailOmitted',json('true')),
+        CASE WHEN json_array_length(facts)>0 THEN json_object('summary',summary,'facts',json(facts)) END
     FROM top ORDER BY position
 """
 
 // Enforce the budget on the encoded payload, including quoting, separators and
 // omission counts. A byte-level tokenizer can use at most one token per byte.
-priv fn pack(stmt: Statement, budget: u64) -> str needs { SQLite } fails { QueryError } {
+priv fn pack(stmt: Statement, budget: u64, complete: bool) -> str needs { SQLite } fails { QueryError } {
     let items: Vec<str> = []
     let size: u64 = 0
     let total: u64 = 0
@@ -127,6 +134,17 @@ priv fn pack(stmt: Statement, budget: u64) -> str needs { SQLite } fails { Query
         let item = if fact.is_empty() { "$base,\"$kind\":$value}" } else { "$base,${fact[1..fact.len()]}" }
         let envelope = "{\"matches\":[],\"omitted\":$total}"
         let overhead = envelope.len() + items.len() + size
+        if complete && kind != "review" {
+            let details = column_text(stmt, 6)?
+            if !details.is_empty() {
+                let expanded = "$base,${details[1..details.len()]}"
+                if overhead + expanded.len() <= budget {
+                    item = move expanded
+                } else {
+                    item = "${item[0..item.len() - 1]},\"detailOmitted\":true}"
+                }
+            }
+        }
         if kind == "review" || overhead + item.len() > budget {
             // Do not cut a command or return a partial fact as a complete fix.
             item = "$base,\"detailOmitted\":true}"
@@ -148,6 +166,7 @@ pub fn context(db: Database, pattern: regex.Matcher, args: Context) -> str
         fail QueryError { message: "Expected a task (1–4096 characters), budgetTokens 128–16384, k 1–10" }
     }
     let tokens = terms(pattern, args.task)
+    if args.detail != "compact" && args.detail != "facts" { fail QueryError { message: "Expected compact or facts" } }
     let recent = tokens.contains("\"recent\"") || tokens.contains("\"latest\"")
     let words: Vec<str> = []
     for token in tokens {
@@ -158,7 +177,12 @@ pub fn context(db: Database, pattern: regex.Matcher, args: Context) -> str
         fail QueryError { message: "Add a distinctive term or request recent work for a project" }
     }
     if words.len() > 64 { fail QueryError { message: "Narrow the task to 64 distinct terms" } }
-    let threshold = if words.len() == 2 { 2 } else { (words.len() + 1) / 2 }
+    // Long natural-language tasks contain filler beyond the stopword list.
+    // Only relax coverage inside a strict project boundary.
+    let threshold = if words.len() == 2 { 2 }
+        else if words.len() >= 8 && !args.project.is_empty() && !args.include_other_projects {
+            (2 * words.len() + 4) / 5
+        } else { (words.len() + 1) / 2 }
     let sql = std.ffi.CStr.from_str(CANDIDATES) catch {
         std.Malformed { .. } => fail QueryError { message: "Invalid context SQL" }
     }
@@ -171,5 +195,5 @@ pub fn context(db: Database, pattern: regex.Matcher, args: Context) -> str
     bind_text(stmt, 5, if recent { "recent" } else { "rank" })?
     bind_text(stmt, 6, if words.is_empty() { "\"\"" } else { std.text.join(words, " OR ") })?
     bind_text(stmt, 7, "${args.k}")?
-    pack(stmt, args.budget_tokens)?
+    pack(stmt, args.budget_tokens, args.detail == "facts")?
 }

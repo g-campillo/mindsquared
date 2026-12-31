@@ -98,7 +98,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return if args.len() == 0 { 2 } else { 0 }
     }
     let cmd = args[0]
-    let copying = args.len() == 3 && (cmd == "migrate" || cmd == "backup" || cmd == "restore")
+    let copying = args.len() == 3 && (cmd == "migrate" || cmd == "migrate-reviewed" || cmd == "backup" || cmd == "restore")
     let server = args.len() == 1 || (args.len() == 2 && (cmd == "--write" || cmd == "mcp"))
     let writable = args.len() == 2 && (cmd == "--write" || cmd == "edit")
     if !copying && !server && !valid_command(args) {
@@ -115,7 +115,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         defer { let _ = SQLite.close(db) }
         if copying {
-            snapshot(db, args[2], args[0] == "migrate") catch {
+            let review: Option<str> = .None
+            if cmd == "migrate-reviewed" {
+                let raw = try { std.sys.Stdio.read_all_bytes(16777216)?.into_str()? } catch {
+                    _ => { std.sys.Stdio.eprintln("Expected UTF-8 review on stdin (max 16 MiB)"); return 2 }
+                }
+                review = .Some(move raw)
+            }
+            snapshot(db, args[2], cmd == "migrate" || cmd == "migrate-reviewed", review) catch {
                 QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
             }
             return 0

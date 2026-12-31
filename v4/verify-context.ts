@@ -9,6 +9,7 @@ import { saveNote, updateNote } from "../src/notes.ts";
 import golden from "../eval/golden.json";
 import { score, type Probe } from "../eval/score.ts";
 import { call, connect, roundTrip } from "./verify-storage.ts";
+import { responseTokens } from "./tokens.ts";
 
 type Input = Record<string, unknown>;
 type Match = {
@@ -30,16 +31,7 @@ async function context(client: Client, args: Input) {
 
 function countTokens(label: string, baseline: string[], current: string[], offline = false) {
   if (!process.argv.includes("--tokens")) return;
-  // Warm the local vocabulary on synthetic data first. Private response text
-  // is only passed via stdin to the offline counter; only totals are printed.
-  const counter = Bun.spawnSync(["uv", "run", ...(offline ? ["--offline"] : []),
-    "--no-project", "--with", "tiktoken==0.14.0", "python", "-I", "-c", `
-import json,sys,tiktoken
-enc = tiktoken.get_encoding("o200k_base")
-print(json.dumps([sum(len(enc.encode_ordinary(t)) for t in group) for group in json.load(sys.stdin)]))
-`], { stdin: Buffer.from(JSON.stringify([baseline, current])) });
-  assert.equal(counter.exitCode, 0, "Local token counter failed");
-  const [before, after] = JSON.parse(counter.stdout.toString());
+  const [before, after] = responseTokens([baseline, current], offline);
   console.log(`${label} response tokens (o200k_base): ${before} → ${after}`);
 }
 
