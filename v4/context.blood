@@ -80,8 +80,12 @@ priv const CANDIDATES: str = """
         SELECT *,count(*) OVER () AS total,row_number() OVER (
           ORDER BY outside, (hits=json_array_length(?1)) DESC,
             CASE WHEN ?5='recent' THEN updated_at END DESC,
-            CASE freshness WHEN 'verified' THEN 0 WHEN 'unverified' THEN 1 ELSE 2 END,
-            score ASC NULLS LAST,updated_at DESC,id DESC) AS position
+            (freshness='review'),
+            -- A verified record may match only incidental terms, including
+            -- words inherited from superseded notes. Rank partial hits by
+            -- relevance before using verification to break ties.
+            (hits=json_array_length(?1) AND freshness='verified') DESC,
+            score ASC NULLS LAST,(freshness='verified') DESC,updated_at DESC,id DESC) AS position
         FROM candidates
     ),
     top AS MATERIALIZED (
