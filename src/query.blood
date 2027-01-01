@@ -28,3 +28,10 @@ test "split identifiers, quote FTS operators, discard noise and repeats" {
     assert terms(pattern, "a b how do I do that").is_empty()
     assert terms(pattern, "café año").len() == 2
 }
+
+test "token spans preserve combining marks and multibyte characters across long runs" {
+    let pattern = word_pattern()?
+    let run = std.text.repeat("ab", 2048)
+    let words = terms(pattern, "🧭Café.東京/$run—año_42 東京")
+    assert std.text.join(words, ",") == "\"café\",\"東京\",\"$run\",\"año\",\"42\""
+}

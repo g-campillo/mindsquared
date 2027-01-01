@@ -58,6 +58,207 @@ priv fn request(id: i64, tool: str, json: str) -> str {
     """
 }
 
+test "stdio recovers from malformed JSON and missing tool names in the same session" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rpc.db")?
+        let _ = invoke(["init", path.clone()])?
+        let missing = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}}"#
+        let valid = request(4, "overview", r#"{"structured":true}"#)
+        let reply = invoke([path.clone()], "$START\n{broken\n$missing\n$valid\n")?
+        let lines = reply.trim().split("\n")
+        assert lines.len() == 5
+        let parse = std.json.Cursor.new(lines[2])
+        assert parse.field("id")?.kind()? is .Null
+        assert parse.field("error")?.field("code")?.as_i64()? == -32700
+        let bad = std.json.Cursor.new(lines[3])
+        assert bad.field("id")?.as_i64()? == 3
+        assert bad.field("error")?.field("code")?.as_i64()? == -32602
+        let ok = std.json.Cursor.new(lines[4])
+        assert ok.field("id")?.as_i64()? == 4
+        assert ok.field("result")?.field("structuredContent")?.field("active")?.as_i64()? == 0
+    }
+}
+
+test "invalid MCP filters fail without returning unfiltered results" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("filters.db")?
+        let _ = invoke(["init", path.clone()])?
+        let _ = invoke(["save",path.clone()], r#"{"operationId":"seed","title":"Quartz","summary":"Hidden text"}"#)?
+        let calls: Vec<str> = [
+            START.clone(),
+            request(3, "search", r#"{"query":"quartz","type":null}"#),
+            request(4, "search", r#"{"query":"quartz","k":0}"#),
+            request(5, "search", r#"{"query":"quartz","projet":"lab"}"#),
+            request(6, "context", r#"{"task":"quartz","project":" "}"#),
+            request(7, "search", r#"{"query":"quartz"}"#)
+        ]
+        let reply = invoke([path.clone()], "${std.text.join(calls, "\n")}\n")?
+        let lines = reply.trim().split("\n")
+        assert lines.len() == 7
+        for i in 2..6 {
+            let row = std.json.Cursor.new(lines[i])
+            assert row.field("result")?.field("isError")?.as_bool()?
+            assert !lines[i].contains("Hidden text")
+        }
+        assert lines[6].contains("Hidden text")
+    }
+}
+
+test "null MCP replacement targets cannot turn into standalone saves" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("writes.db")?
+        let _ = invoke(["init", path.clone()])?
+        let bad = request(3, "save", r#"{"operationId":"retry","title":"Unexpected","summary":"Old","supersedes":null}"#)
+        let good = request(4, "save", r#"{"operationId":"retry","title":"Expected","summary":"New"}"#)
+        let reply = invoke(["--write",path.clone()], "$START\n$bad\n$good\n")?
+        let lines = reply.trim().split("\n")
+        assert lines.len() == 4
+        assert std.json.Cursor.new(lines[2]).field("result")?.field("isError")?.as_bool()?
+        assert !lines[3].contains("\"isError\":true")
+        let record = invoke(["get",path.clone(),"1"])?
+        assert std.json.Cursor.new(record).field("title")?.as_str()? == "Expected"
+        assert invoke(["doctor",path.clone()])?.contains("\"operations\":1")
+    }
+}
+
+test "eval and eval-context rank title matches ahead of summary matches" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ranking.db")?
+        let _ = invoke(["init", path.clone()])?
+        let _ = invoke(["save",path.clone()], r#"{"operationId":"a","title":"Quartz","summary":"Cedar","project":"lab"}"#)?
+        let _ = invoke(["save",path.clone()], r#"{"operationId":"b","title":"Cedar","summary":"Quartz","project":"lab"}"#)?
+        let labels = r#"{"queries":[{"query":"quartz","expect":[1]},{"query":"cedar","expect":[2]}]}"#
+        let probes = """
+            {"task":"quartz","id":1}
+            {"task":"cedar","id":2}
+        """
+        let search = invoke(["eval",path.clone()], labels)?
+        let context = invoke(["eval-context",path.clone()], probes)?
+        for report in [search,context] {
+            let row = std.json.Cursor.new(report)
+            assert row.field("queries")?.as_i64()? == 2
+            assert row.field("recall@1")?.as_f64()? == 1.0
+            assert row.field("recall@3")?.as_f64()? == 1.0
+            assert row.field("recall@5")?.as_f64()? == 1.0
+            assert row.field("mrr")?.as_f64()? == 1.0
+        }
+    }
+}
+
+test "WAL reader keeps its snapshot while another connection commits an edit" {
+    provide { SQLite, std.sys.Host, std.mem.Arena } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("reader.db")?
+        let _ = invoke(["init",path.clone()])?
+        let _ = invoke(["save",path.clone()], r#"{"operationId":"create","title":"Gateway","summary":"Before"}"#)?
+        let .Some(reader) = SQLite.open(std.ffi.CStr.from_str(path)?, 0) else { fail QueryError { message: "reader" } }
+        defer { let _ = SQLite.close(reader) }
+        script(reader, "BEGIN")?
+        let query = "SELECT revision||':'||summary FROM note WHERE id=1"
+        assert scalar(reader, query, [])? == "1:Before"
+        let _ = invoke(["edit",path.clone()], r#"{"operationId":"edit","id":1,"expectedRevision":1,"summary":"After"}"#)?
+        assert scalar(reader, query, [])? == "1:Before"
+        script(reader, "COMMIT")?
+        assert scalar(reader, query, [])? == "2:After"
+    }
+}
+
+test "two writers reject stale edits and replay committed updates exactly once" {
+    provide { SQLite, std.sys.Host, std.mem.Arena } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("writers.db")?
+        let _ = invoke(["init",path.clone()])?
+        let _ = invoke(["save",path.clone()], r#"{"operationId":"create","title":"Router","summary":"Setup"}"#)?
+        let .Some(db) = SQLite.open(std.ffi.CStr.from_str(path)?, 1) else { fail QueryError { message: "writer" } }
+        defer { let _ = SQLite.close(db) }
+        assert scalar(db, "SELECT revision FROM note", [])? == "1"
+        let first = r#"{"operationId":"edit","id":1,"expectedRevision":1,"append":"First"}"#
+        let receipt = invoke(["edit",path.clone()], first)?
+        let stale = std.json.decode<Update>(first.replace("edit","other").replace("First","Second"))?
+        assert (try write(db, .Update(move stale))).is_err()
+        let retry = std.json.decode<Update>(first)?
+        assert write(db, .Update(move retry))? == receipt.trim()
+        let conflict = std.json.decode<Update>(r#"{"operationId":"edit","id":1,"expectedRevision":2,"append":"Conflict"}"#)?
+        assert (try write(db, .Update(move conflict))).is_err()
+        assert scalar(db, "SELECT revision||':'||body FROM note", [])? == "2:First"
+        assert scalar(db, "SELECT count(*) FROM history", [])? == "1"
+        assert scalar(db, "SELECT count(*) FROM operation", [])? == "2"
+    }
+}
+
+test "a busy writer can retry after the other connection releases its lock" {
+    provide { SQLite, std.sys.Host, std.mem.Arena } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("locked.db")?
+        let _ = invoke(["init",path.clone()])?
+        let file = std.ffi.CStr.from_str(path)?
+        let .Some(owner) = SQLite.open(file, 1) else { fail QueryError { message: "owner" } }
+        defer { let _ = SQLite.close(owner) }
+        let .Some(writer) = SQLite.open(file, 1) else { fail QueryError { message: "writer" } }
+        defer { let _ = SQLite.close(writer) }
+        // Fail immediately on lock contention so the test needs no timers.
+        script(writer, "PRAGMA busy_timeout=0")?
+        script(owner, "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")?
+        let request = r#"{"operationId":"retry","title":"Gateway","summary":"Reset"}"#
+        let blocked = std.json.decode<Save>(request)?
+        assert (try write(writer, .Save(move blocked))).is_err()
+        assert scalar(owner, "SELECT count(*) FROM operation", [])? == "0"
+        script(owner, "COMMIT")?
+        let _ = write(writer, .Save(std.json.decode<Save>(request)?))?
+        assert scalar(owner, "SELECT count(*) FROM operation", [])? == "1"
+        assert scalar(owner, "SELECT count(*) FROM note", [])? == "1"
+    }
+}
+
+test "backup refuses destination sidecars and removes its private files" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source.db")?
+        let dest = dir.join("backup.db")?
+        let _ = invoke(["init",path.clone()])?
+        for suffix in ["-wal","-shm","-journal"] {
+            let sidecar = "$dest$suffix"
+            std.sys.write_text(sidecar, "preserve")?
+            let _ = invoke(["backup",path.clone(),dest.clone()], "", false)?
+            assert std.sys.Fs.read_text(sidecar)? == "preserve"
+            assert !std.sys.Fs.exists(dest)?
+            assert std.sys.Fs.list(dir.path())?.len() == 2
+            std.sys.Fs.remove(sidecar)?
+        }
+        let _ = invoke(["backup",path.clone(),dest.clone()])?
+        let _ = invoke(["doctor",dest.clone()])?
+    }
+}
+
+test "backup validation failure leaves no staged database or published copy" {
+    provide { SQLite, std.sys.Host, std.mem.Arena } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("broken.db")?
+        let dest = dir.join("backup.db")?
+        let _ = invoke(["init",path.clone()])?
+        let .Some(db) = SQLite.open(std.ffi.CStr.from_str(path)?, 1) else { fail QueryError { message: "fixture" } }
+        defer { let _ = SQLite.close(db) }
+        script(db, "DROP TRIGGER note_insert")?
+        let _ = invoke(["backup",path.clone(),dest.clone()], "", false)?
+        assert !std.sys.Fs.exists(dest)?
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name='note_insert'", [])? == "0"
+    }
+}
+
 test "stdio advertises only allowed tools and serves all seven against one store" {
     provide { SQLite, std.sys.Host } {
         let dir = std.r#test.TempDir.new()?

@@ -63,3 +63,11 @@ test "citation lists ignore bare IDs and retain order" {
     let ids = references(pattern, numbers, "row id 123, [id 41], NOTES 15 and 61, 18 & 23. note 15. keynotes 99")
     assert std.json.encode(ids) == "[41,15,61,18,23]"
 }
+
+test "citations after long Unicode text skip zero, overflow and unrelated numbers" {
+    let pattern = ref_pattern()?
+    let numbers = regex.Matcher.compile(r"[0-9]+", budget: .Runtime)?
+    let prefix = std.text.repeat("雪⛄ ", 2048)
+    let text = "${prefix}notes 0, 12 and 9223372036854775808 & 42\n[id 7] note 12. row id 99"
+    assert std.json.encode(references(pattern, numbers, text)) == "[12,42,7]"
+}
