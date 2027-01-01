@@ -22,39 +22,37 @@ Brain uses SQLite FTS5 and BM25 to find relevant notes. The agent can read a sin
 
 ## Quickstart
 
-These instructions build **v4**, the experimental [Blood](https://github.com/anomalyco/blood) implementation. The runtime is one executable linked to system SQLite. The repository also contains the earlier Bun implementation, v3.
+Brain is written in [Blood](https://github.com/anomalyco/blood). It builds into one executable linked to system SQLite through a small C adapter.
 
-**Tested on Apple Silicon macOS** with Xcode Command Line Tools, [Bun](https://bun.sh/) and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Put `bun` and `blood` on your `PATH`. Run the setup blocks in the same shell so `BIN` and `DB` stay available.
+**Tested on Apple Silicon macOS** with Xcode Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Put `blood` on your `PATH`. Use SQLite 3.45 or newer with FTS5 and JSON support. Run the blocks in the same shell so `BIN` and `DB` stay available.
 
 ### 1. Build the server
+
+If `~/.local/bin/brain` already exists, preserve it for rollback before installing the new binary.
 
 ```sh
 git clone https://github.com/g-campillo/mindsquared.git
 cd mindsquared
-bun install --frozen-lockfile
-bun run v4:build
+blood --frozen test
+blood --frozen build -o brain
 
-BIN="$HOME/.local/bin/brain-v4"
-DB="$HOME/.local/share/brain-v4/notes.db"
+BIN="$HOME/.local/bin/brain"
+DB="$HOME/.local/share/brain/notes.db"
 mkdir -p "$HOME/.local/bin"
-install -m 755 v4/brain-preview "$BIN"
+install -m 755 brain "$BIN"
 ```
 
 ### 2. Create a database
 
-**Already have notes?** Skip this block. For v3 or a v4 backup, follow [Backups and migration](#backups-and-migration). For an existing v4 database, set `DB` to its absolute path and [connect your client](#connect-your-client).
-
-For a fresh start, use the bundled v3 schema initializer to make an empty temporary database. The v4 migration then creates your permanent store. This is a one-time step.
+**Already have notes?** Skip initialization. If you used the Blood preview, keep your existing database path (often `~/.local/share/brain-v4/notes.db`). Set `DB` to that absolute path, run `"$BIN" doctor "$DB"` and [connect your client](#connect-your-client). For a v3 database or backup, follow [Backups and migration](#backups-and-migration).
 
 ```sh
 mkdir -p -m 700 "$(dirname "$DB")"
-seed="$(mktemp -d)"
-BRAIN_DB="$seed/empty.db" bun run src/main.ts doctor
-"$BIN" migrate "$seed/empty.db" "$DB"
+"$BIN" init "$DB"
 "$BIN" doctor "$DB"
 ```
 
-The last command should report `"schema":2`, `"sqlite":"ok"`, `"fts":"ok"` and zero records. Schema 2 is the database format used by Brain v4.
+`init` creates a private database and refuses to overwrite an existing file. `doctor` should report `"schema":2`, `"sqlite":"ok"`, `"fts":"ok"` and zero records.
 
 ## Connect your client
 
@@ -64,7 +62,7 @@ Your MCP client starts Brain as a local process. Give it the executable and argu
 | --- | --- | --- |
 | Name | `brain` | `brain` |
 | Transport | `stdio` | `stdio` |
-| Command | Absolute path to `brain-v4` | Same executable |
+| Command | Absolute path to `brain` | Same executable |
 | Arguments, in order | Absolute path to `notes.db` | `--write`, then the database path |
 | Available tools | 5 | 7 |
 
@@ -73,13 +71,19 @@ The examples enable writes so you can save your first note. Omit `--write` for a
 <details>
 <summary><strong>Any client using an <code>mcpServers</code> JSON configuration</strong></summary>
 
-Merge this entry into your existing configuration. Replace both example paths with the output of `echo "$BIN"` and `echo "$DB"`. JSON clients may pass `~` and `$HOME` literally.
+Print a configuration with both absolute paths filled in:
+
+```sh
+"$BIN" config "$DB" "$BIN" --write
+```
+
+Merge the `brain` entry into your existing configuration. It will look like this:
 
 ```json
 {
   "mcpServers": {
     "brain": {
-      "command": "/absolute/path/to/brain-v4",
+      "command": "/absolute/path/to/brain",
       "args": ["--write", "/absolute/path/to/notes.db"]
     }
   }
@@ -180,13 +184,13 @@ For example, the second prompt above could start with this tool call:
 }
 ```
 
-`budgetTokens` is a conservative ceiling. Brain counts each UTF-8 byte of the result JSON as one token. See [task context](docs/brain-v4.md#milestone-3-task-context) for ranking, freshness and selective reads.
+`budgetTokens` is a conservative ceiling. Brain counts each UTF-8 byte of the result JSON as one token. See [task context](docs/brain.md#task-context) for ranking, freshness and selective reads.
 
 ## Backups and migration
 
 Use a **new destination path** for each backup, restore or migration. Brain refuses to overwrite existing databases. Backups include note IDs, history and write receipts.
 
-**Create a backup** from a working v4 database:
+**Create a backup** from a working database:
 
 ```sh
 "$BIN" backup "$DB" "$DB.backup"
@@ -205,17 +209,18 @@ Then [connect your client](#connect-your-client) to the restored database.
 
 ### Coming from v3
 
-Pause v3 writers and back up the original first. Set `V3` to your actual v3 database path and `DB` to a **different, unused** v4 path. Migrate from the original database or a complete SQLite snapshot. Copying just `notes.db` from a database in WAL mode can lose recent changes or leave the copy unreadable.
+Pause v3 writers and back up the original first. Set `V3` to your actual schema 1 database and `DB` to a **different, unused** path. Migrate from the original database or a complete SQLite snapshot. Copying just `notes.db` from a database in WAL mode can lose recent changes or leave the copy unreadable.
 
 ```sh
 V3="$HOME/.local/share/brain/notes.db"
+DB="$HOME/.local/share/brain/notes-v4.db"
 mkdir -p -m 700 "$(dirname "$DB")"
 "$BIN" migrate "$V3" "$DB"
 "$BIN" doctor "$DB"
 ```
 
-Plain migration preserves IDs and original evidence. For authored summaries, facts and replacements, use the [reviewed migration](docs/brain-v4.md#reviewed-migration) instead. The two stores do not sync. Switch all clients together and keep v3 for rollback. `bun run build` and `brain install` belong to v3.
+Plain migration preserves IDs and original evidence. For authored summaries, facts and replacements, use [reviewed migration](docs/brain.md#reviewed-migration). The stores do not sync. Switch all clients together and keep the original for rollback. Transfers use SQLite snapshots; legacy Markdown import and export are retired.
 
 ---
 
-**For contributors:** [Architecture and verification](docs/brain-v4.md) · [Retrieval evaluation](docs/brain-v4.md#multi-project-trial) · [Cutover and rollback](docs/brain-v4.md#cutover-and-rollback-checklist)
+**For contributors:** [Architecture and verification](docs/brain.md) · [Retrieval evaluation](docs/brain.md#retrieval-evaluation) · [Cutover and rollback](docs/brain.md#cutover-and-rollback)

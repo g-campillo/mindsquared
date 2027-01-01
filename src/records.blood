@@ -147,6 +147,14 @@ pub fn validate_fields(raw: str) fails { std.json.Bad, QueryError } {
     }
 }
 
+pub fn context_args(raw: str) -> Context fails { std.json.Bad, QueryError } {
+    let args = std.json.decode<Context>(raw)?
+    if args.project.trim().is_empty() && std.json.Cursor.new(raw).get_field("project")?.is_some() {
+        fail QueryError { message: "Supply a project slug or omit project" }
+    }
+    args
+}
+
 pub fn handle_record(db: Database, pattern: regex.Matcher, call: mcp.Tool.Call, writable: bool) -> mcp.Tool.Result needs { SQLite } {
     provide { std.mem.Arena } {
         try {
@@ -170,10 +178,7 @@ pub fn handle_record(db: Database, pattern: regex.Matcher, call: mcp.Tool.Call, 
                     response(get(db, args)?, args.structured)?
                 }
                 "brain_context" => {
-                    let args = call.decode<Context>()?
-                    if args.project.trim().is_empty() && std.json.Cursor.new(call.arguments_raw).get_field("project")?.is_some() {
-                        return mcp.Tool.Result.error("Supply a project slug or omit project")
-                    }
+                    let args = context_args(call.arguments_raw)?
                     response(context(db, pattern, args)?, args.structured)?
                 }
                 "brain_save" if writable => mcp.Tool.Result.text(write(db, .Save(call.decode<Save>()?))?),

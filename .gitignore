@@ -1,7 +1,9 @@
-node_modules/
-brain
+/brain
 *.db
 *.db-wal
 *.db-shm
-/v4/brain-preview
+*.db-journal
 *.db.stage-*
+*.db.backup
+*.jsonl
+/eval/

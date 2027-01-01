@@ -1,0 +1,111 @@
+namespace brain
+
+priv fn fresh() -> Database needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let .Some(db) = SQLite.open(c":memory:", 1) else { fail QueryError { message: "SQLite memory store" } }
+    errdefer { let _ = SQLite.close(db) }
+    create_store(db)?
+    db
+}
+
+test "empty store has the current schema, application ID and FTS triggers" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        assert schema_version(db) == 2
+        validate_store(db, true)?
+        assert scalar(db, "SELECT count(*) FROM note", [])? == "0"
+        script(db, "DROP TRIGGER note_update")?
+        assert (try validate_store(db, false)).is_err()
+    }
+}
+
+test "complete matches prefer verified guidance, partial matches prefer relevance" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let pattern = word_pattern()?
+        script(db, """
+            INSERT INTO note(title,body,project,verified_at) VALUES
+              ('clover proxy','Unverified alternative','atlas',NULL),
+              ('clover proxy','Restart clover proxy','atlas',datetime('now')),
+              ('clover proxy alternative spaceship','Other instructions','lab',NULL),
+              ('Maple','Old advice','atlas','2000-01-01'),
+              ('Indigo','Coverage','atlas',NULL), ('Cedar','Coverage','atlas',NULL);
+        """)?
+        let full = context(db, pattern, Context { task: "clover proxy", project: "atlas", k: 1 })?
+        assert full.contains("\"id\":2")
+        let task = "clover proxy alternative spaceship"
+        let first = context(db, pattern, Context { task: task.clone(), project: "atlas", k: 1 })?
+        assert first.contains("\"id\":1") && first.contains("\"match\":\"partial\"")
+        let pair = context(db, pattern, Context { task: task.clone(), project: "atlas" })?
+        assert scalar(db, "SELECT json_group_array(value->>'id') FROM json_each(?1,'$.matches')", [pair])? == "[1,2]"
+        let old = context(db, pattern, Context { task: "maple", project: "atlas" })?
+        assert old.contains("\"freshness\":\"review\"") && !old.contains("Old advice")
+        let tiny = context(db, pattern, Context { task: "clover", project: "atlas", budget_tokens: 128 })?
+        assert tiny.len() <= 128 && tiny.contains("\"detailOmitted\":true")
+        let probes = r#"{"id":1,"task":"clover proxy alternative spaceship"}"#
+        assert evaluate(db, pattern, probes, true)?.contains("\"first\":1")
+    }
+}
+
+test "FTS filters are literal, full matches precede loose matches and missed probes count" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        script(db, """
+            INSERT INTO note(title,body,tags,project) VALUES
+              ('VPN','DNS café','a_b %','atlas'), ('VPN','network','axb','lab'), ('DNS','other','axb','atlas');
+        """)?
+        let pattern = word_pattern()?
+        let ids = search_ids(db, pattern, "VPN.dns")?
+        assert ids.len() == 3 && ids[0] == 1
+        for tag in ["a_b","%"] {
+            let rows = search(db, pattern, SearchArgs { query: "VPN", tag: tag.clone(), r#type: .None })?
+            assert rows.contains("café") && !rows.contains("network")
+        }
+        assert search_ids(db, pattern, "cafe")?[0] == 1
+        assert search_ids(db, pattern, "how do I")?.is_empty()
+        let labels = r#"{"gate":{"recall@5":0.95},"queries":[{"query":"cafe","expect":[1]},{"query":"none","expect":[3]}]}"#
+        let below: Option<str> = try evaluate(db, pattern, labels, false)
+        assert !below.is_some()
+        let score = evaluate(db, pattern, labels.replace("0.95","0.5"), false)?
+        assert score.contains("\"mrr\":0.5") && score.contains("\"passed\":1")
+        let empty: Option<str> = try evaluate(db, pattern, r#"{"queries":[]}"#, false)
+        assert !empty.is_some()
+    }
+}
+
+priv fn edit(db: Database, json: str) -> str needs { SQLite, std.mem.Arena } fails { QueryError, std.json.Bad } {
+    write(db, .Update(std.json.decode<Update>(json)?))?
+}
+
+test "history, facts and index survive rollback, restoration and supersession" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let pattern = word_pattern()?
+        let save = std.json.decode<Save>(r##"{"operationId":"original","title":"Setup","summary":"Network","body":"# Check\r\n雪 cobalt","facts":[{"kind":"fix","text":"zebraquery"},{"kind":"check","text":"ping"}]}"##)?
+        let _ = write(db, .Save(move save))?
+        let _ = edit(db, r#"{"id":1,"expectedRevision":1,"operationId":"clear","facts":[]}"#)?
+        assert search_ids(db, pattern, "zebraquery")?.is_empty()
+        let fact = get(db, std.json.decode<Get>(r#"{"id":1,"revision":1,"factKind":"fix"}"#)?)?
+        assert fact.contains("zebraquery") && !fact.contains("ping")
+        let excerpt = get(db, std.json.decode<Get>(r#"{"id":1,"section":"Check"}"#)?)?
+        assert excerpt.contains("雪 cobalt")
+        let _ = edit(db, r#"{"id":1,"expectedRevision":2,"operationId":"restore","restoreRevision":1}"#)?
+        assert search_ids(db, pattern, "zebraquery")?[0] == 1
+        let stale = r#"{"operationId":"new","title":"Current","summary":"Indigo","supersedes":{"id":1,"expectedRevision":1}}"#
+        let bad = std.json.decode<Save>(stale)?
+        assert (try write(db, .Save(move bad))).is_err()
+        assert search_ids(db, pattern, "indigo")?.is_empty()
+        let good = std.json.decode<Save>(stale.replace("Revision\":1", "Revision\":3"))?
+        let _ = write(db, .Save(move good))?
+        assert search_ids(db, pattern, "zebraquery")?.is_empty()
+        let current = context(db, pattern, Context { task: "zebraquery" })?
+        assert current.contains("\"match\":\"replacement\"") && current.contains("\"id\":2")
+        let revive: Option<str> = try edit(db, r#"{"operationId":"revive","id":1,"expectedRevision":4,"restoreRevision":1}"#)
+        assert !revive.is_some()
+        assert (try script(db, "DELETE FROM history")).is_err()
+        validate_store(db, true)?
+    }
+}

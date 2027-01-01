@@ -1,13 +1,35 @@
 namespace brain
 
-// Extend the copied v1 rows in place. The old body stays byte-for-byte
-// evidence; only the FTS projection combines it with newly authored facts.
+// Start new stores and migrated stores with the same column order. The
+// revision view and history triggers copy whole rows, including nulls.
+priv const CREATE: str = """
+    BEGIN IMMEDIATE;
+    CREATE TABLE note (
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'session-summary',
+        status TEXT NOT NULL DEFAULT 'active',
+        project TEXT, site TEXT, jira TEXT, source TEXT,
+        tags TEXT NOT NULL DEFAULT '',
+        superseded_by INTEGER REFERENCES note(id) DEFERRABLE INITIALLY DEFERRED,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+    CREATE INDEX note_project_idx ON note(project);
+    CREATE INDEX note_type_idx ON note(type);
+    CREATE INDEX note_updated_idx ON note(updated_at DESC);
+"""
+
 priv const MIGRATE: str = """
     BEGIN IMMEDIATE;
     DROP TRIGGER note_ai;
     DROP TRIGGER note_ad;
     DROP TRIGGER note_au;
     DROP TABLE note_fts;
+"""
+
+priv const COLUMNS: str = """
     ALTER TABLE note ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE note ADD COLUMN summary TEXT NOT NULL DEFAULT '';
     ALTER TABLE note ADD COLUMN facts TEXT NOT NULL DEFAULT '[]' CHECK(json_type(facts)='array');
@@ -77,6 +99,23 @@ priv const INDEX: str = """
     COMMIT;
 """
 
+// Never open a destination for creation directly. Use the same private
+// staging, integrity checks and no-replace publication as a restore.
+pub fn initialize(destination: str) needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let .Some(db) = SQLite.open(c":memory:", 1) else {
+        fail QueryError { message: "Could not initialize SQLite" }
+    }
+    defer { let _ = SQLite.close(db) }
+    create_store(db)?
+    snapshot(db, destination, false, .None)?
+}
+
+pub fn create_store(db: Database) needs { SQLite, std.mem.Arena } fails { QueryError } {
+    script(db, CREATE)?
+    script(db, COLUMNS)?
+    script(db, INDEX)?
+}
+
 // FTS5's rank=1 check includes external content and requires write access.
 pub fn validate_store(db: Database, check_index: bool) needs { SQLite, std.mem.Arena } fails { QueryError } {
     if scalar(db, "SELECT application_id=0x42524E34 FROM pragma_application_id", [])? != "1" {
@@ -120,36 +159,95 @@ pub fn validate_store(db: Database, check_index: bool) needs { SQLite, std.mem.A
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
 pub struct Review {
     pub id: i64
-    pub fingerprint: str
+    pub fingerprint: str = ""
     pub summary: str
     pub facts: Vec<Fact>
+    pub superseded_by: Option<i64>
+    pub reason: Option<str>
 }
 
-// Import annotations into the first revision before installing the history
-// triggers. Original evidence, timestamps and verification state stay intact.
-priv fn annotate(db: Database, raw: str) needs { SQLite, std.mem.Arena } fails { QueryError } {
-    let entries = std.json.decode<Vec<Review>>(raw) catch {
-        std.json.Bad { .. } => fail QueryError { message: "Expected an array of reviewed annotations" }
+priv fn review_text(value: str) fails { QueryError } {
+    if value.trim().is_empty() || std.text.char_count(value) > 2048 || value.contains("\0") {
+        fail QueryError { message: "Expected review text of 1 to 2048 characters without NUL" }
+    }
+}
+
+// Bind only unbound reviews. Import rechecks every fingerprint against the
+// staged copy, so a later change to the source invalidates the entire batch.
+pub fn reviews(db: Database, raw: str, binding: bool) -> Vec<Review>
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let input = raw.trim()
+    let json = if input.starts_with("[") { input.clone() } else { "[${input.replace("\n", ",")}]" }
+    let entries = std.json.decode<Vec<Review>>(json) catch {
+        std.json.Bad { .. } => fail QueryError { message: "Expected reviewed annotations as an array or JSON Lines" }
     }
     if entries.is_empty() { fail QueryError { message: "Empty review" } }
-    for row in entries {
+    let retiring: Vec<i64> = []
+    for entry in entries {
+        if entry.superseded_by.is_some() { retiring.push(entry.id) }
+    }
+    let seen: Vec<i64> = []
+    for i in 0..entries.len() {
+        let row = entries[i].clone()
         let id = "${row.id}"
         let original = scalar(db, """
             SELECT json_array(id,title,body,type,status,project,site,jira,source,tags,superseded_by,created_at,updated_at)
-            FROM note WHERE id=?1 AND status='active' AND superseded_by IS NULL AND summary=''
+            FROM note WHERE id=?1 AND status='active' AND superseded_by IS NULL
         """, [id.clone()])?
-        if original.is_empty() || row.summary.trim().is_empty() ||
-           std.enc.hex_str(std.crypto.sha256(original)) != row.fingerprint {
+        let hash = std.enc.hex_str(std.crypto.sha256(original))
+        if original.is_empty() || seen.contains(row.id) || row.id < 1 ||
+           (if binding { !row.fingerprint.is_empty() } else { hash != row.fingerprint }) {
             fail QueryError { message: "Missing, duplicate, invalid or changed review target $id" }
         }
-        let _ = scalar(db, "UPDATE note SET summary=?2,facts=?3,fact_text=?4 WHERE id=?1",
-            [id, row.summary.clone(), std.json.encode(row.facts), project_facts(row.facts)?])?
+        seen.push(row.id)
+        review_text(row.summary)?
+        if row.facts.len() > 32 { fail QueryError { message: "Too many facts for $id" } }
+        for j in 0..row.facts.len() {
+            review_text(row.facts[j].kind)?
+            review_text(row.facts[j].text)?
+            if row.facts[j].source is .Some(source) { review_text(source)? }
+            else if binding { row.facts[j].source = .Some("v3:$id") }
+        }
+        if row.superseded_by is .Some(target) {
+            review_text(row.reason ?? "")?
+            if retiring.contains(target) || scalar(db, """
+                SELECT 1 FROM note a JOIN note b ON a.project IS b.project
+                WHERE a.id=?1 AND b.id=?2 AND b.status='active' AND b.superseded_by IS NULL
+            """, [id.clone(), "$target"])? != "1" {
+                fail QueryError { message: "Invalid replacement for $id" }
+            }
+        }
+        row.fingerprint = move hash
+        entries[i] = move row
     }
-    if scalar(db, "SELECT 1 FROM note WHERE status='active' AND superseded_by IS NULL AND summary='' LIMIT 1", [])? != "" {
+    if scalar(db, "SELECT count(*) FROM note WHERE status='active' AND superseded_by IS NULL", [])? != "${entries.len()}" {
         fail QueryError { message: "Missing annotations for active records; review the new source" }
+    }
+    entries
+}
+
+priv fn migrate_store(db: Database, review: Option<str>) needs { SQLite, std.mem.Arena } fails { QueryError } {
+    script(db, MIGRATE)?
+    script(db, COLUMNS)?
+    let rows = if review is .Some(raw) { reviews(db, raw, false)? } else { [] }
+    // Attach authored facts before installing history triggers. Archive only
+    // afterwards, through the ordinary revision and receipt machinery.
+    for row in rows {
+        let _ = scalar(db, "UPDATE note SET summary=?2,facts=?3,fact_text=?4 WHERE id=?1",
+            ["${row.id}", row.summary.clone(), std.json.encode(row.facts), project_facts(row.facts)?])?
+    }
+    script(db, INDEX)?
+    for row in rows {
+        if row.superseded_by is .Some(target) {
+            let change = std.json.decode<Update>("""
+                {"operationId":"review:retire:${row.id}","id":${row.id},"expectedRevision":1,
+                 "archive":true,"supersededBy":$target}
+            """) catch { std.json.Bad { .. } => fail QueryError { message: "Invalid retirement" } }
+            let _ = write(db, .Update(move change))?
+        }
     }
 }
 
@@ -165,11 +263,7 @@ pub fn snapshot(src: Database, destination: str, migrate: bool, review: Option<s
     let db = SQLite.stage_db(stage)
     let expected: i64 = if migrate { 1 } else { 2 }
     if schema_version(db) != expected { fail QueryError { message: "Expected schema v$expected" } }
-    if migrate {
-        script(db, MIGRATE)?
-        if review is .Some(raw) { annotate(db, raw)? }
-        script(db, INDEX)?
-    }
+    if migrate { migrate_store(db, review)? }
     validate_store(db, true)?
     if SQLite.publish(stage, dest) != 0 {
         fail QueryError { message: "Cannot publish snapshot; use a new path without existing database files" }
