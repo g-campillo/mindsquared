@@ -7,6 +7,32 @@ priv fn fresh() -> Database needs { SQLite, std.mem.Arena } fails { QueryError }
     db
 }
 
+test "SQLite bound strings survive statement finalization and later reads" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let body = std.text.repeat("雪 'café' 🧭\r\n", 16384)
+        let _ = scalar(db, "INSERT INTO note(title,body) VALUES(?1,?2)", ["",body.clone()])?
+        let copy = scalar(db, "SELECT body FROM note", [])?
+        assert scalar(db, "SELECT typeof(title)||length(title) FROM note", [])? == "text0"
+        assert scalar(db, "SELECT title FROM note", [])? == ""
+        assert copy == body
+    }
+}
+
+test "SQLite rejects embedded NUL without inserting a truncated value" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let nul = std.json.decode<str>(r#""before\u0000after""#)?
+        let sql = "INSERT INTO note(title,body) VALUES('test',?1)"
+        assert (try scalar(db, sql, [nul])).is_err()
+        assert scalar(db, "SELECT count(*) FROM note", [])? == "0"
+        let _ = scalar(db, sql, ["after"])?
+        assert scalar(db, "SELECT body FROM note", [])? == "after"
+    }
+}
+
 test "empty store has the current schema, application ID and FTS triggers" {
     provide { SQLite, std.mem.Arena } {
         let db = fresh()?
@@ -77,6 +103,129 @@ test "FTS filters are literal, full matches precede loose matches and missed pro
 
 priv fn edit(db: Database, json: str) -> str needs { SQLite, std.mem.Arena } fails { QueryError, std.json.Bad } {
     write(db, .Update(std.json.decode<Update>(json)?))?
+}
+
+priv fn save_json(db: Database, json: str) -> str needs { SQLite, std.mem.Arena } fails { QueryError, std.json.Bad } {
+    write(db, .Save(std.json.decode<Save>(json)?))?
+}
+
+test "duplicate thresholds include the lower bound of each decision" {
+    let candidate = Candidate { id: 1, revision: 1, score: 0.3499, exact: false }
+    assert decision(candidate) == "clear"
+    candidate.score = 0.35
+    assert decision(candidate) == "related"
+    candidate.score = 0.5499
+    assert decision(candidate) == "related"
+    candidate.score = 0.55
+    assert decision(candidate) == "duplicate"
+}
+
+test "partial evidence produces a related hint and retries preserve the original receipt" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let _ = save_json(db, r#"{"operationId":"one","title":"Proxy routes","summary":"Refresh tunnel"}"#)?
+        let _ = edit(db, r#"{"operationId":"check","id":1,"expectedRevision":1,"verify":true}"#)?
+        // Title Jaccard 1/3 and evidence containment 1/2 yield 0.40.
+        let next = r#"{"operationId":"two","title":"Proxy cache","summary":"Refresh credentials"}"#
+        let preview = check_save(db, std.json.decode<Save>(next)?)?
+        assert std.json.Cursor.new(preview).field("decision")?.as_str()? == "related"
+        assert scalar(db, "SELECT count(*) FROM operation", [])? == "2"
+        let result = save_json(db, next)?
+        let hint = std.json.Cursor.new(result).field("possiblyRelated")?
+        assert hint.field("id")?.as_i64()? == 1 && hint.field("revision")?.as_i64()? == 2
+        assert save_json(db, next)? == result
+        assert scalar(db, "SELECT count(*) FROM note", [])? == "2"
+    }
+}
+
+test "fuzzy duplicate refusal leaves the operation ID free for an explicit override" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let _ = save_json(db, r#"{"operationId":"one","title":"Proxy routes","summary":"Refresh tunnel"}"#)?
+        let next = r#"{"operationId":"two","title":"Proxy routes","summary":"Refresh credentials","force":false}"#
+        let duplicate = std.json.decode<Save>(next)?
+        assert (try write(db, .Save(move duplicate))).is_err()
+        assert scalar(db, "SELECT count(*) FROM operation", [])? == "1"
+        let forced = next.replace("false","true")
+        let receipt = save_json(db, forced)?
+        assert save_json(db, forced)? == receipt
+        assert scalar(db, "SELECT count(*) FROM note", [])? == "2"
+    }
+}
+
+test "identical notes only collide within the same project and site" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        let note = r#"{"operationId":"one","title":"Gateway","summary":"Reset","project":"atlas","site":"east"}"#
+        let _ = save_json(db, note)?
+        let other = note.replace("one","two")
+        let duplicate = std.json.decode<Save>(other)?
+        assert (try write(db, .Save(move duplicate))).is_err()
+        let _ = save_json(db, other.replace("atlas","lab"))?
+        let _ = save_json(db, note.replace("one","three").replace("east","west"))?
+        assert scalar(db, "SELECT count(*) FROM note", [])? == "3"
+    }
+}
+
+test "project filters exclude other slugs by default and rank local matches first on opt-in" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        script(db, """
+            INSERT INTO note(title,body,project,verified_at) VALUES
+              ('Local','quartz proxy','atlas',NULL),
+              ('Quartz proxy tunnel','External','atlas-dev',datetime('now'));
+        """)?
+        let pattern = word_pattern()?
+        let args = Context { task: "quartz proxy tunnel", project: "atlas" }
+        let ids = "SELECT json_group_array(value->>'id') FROM json_each(?1,'$.matches')"
+        assert scalar(db, ids, [context(db, pattern, args)?])? == "[1]"
+        args.include_other_projects = true
+        assert scalar(db, ids, [context(db, pattern, args)?])? == "[1,2]"
+        let rows = search(db, pattern, SearchArgs { query: "quartz proxy tunnel", project: "atlas", r#type: .None })?
+        assert rows.contains("Local") && !rows.contains("atlas-dev")
+    }
+}
+
+test "context follows replacement chains only through in-scope intermediate notes" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        script(db, """
+            INSERT INTO note(id,title,body,project,status,superseded_by) VALUES
+              (1,'Obsolete','cobalt','atlas','archived',2),
+              (2,'Intermediate','','lab','archived',3),
+              (3,'Current','new advice','atlas','active',NULL);
+        """)?
+        let pattern = word_pattern()?
+        let args = Context { task: "cobalt", project: "atlas" }
+        let matches = "SELECT json_group_array(value->>'id') FROM json_each(?1,'$.matches')"
+        assert scalar(db, matches, [context(db, pattern, args)?])? == "[]"
+        script(db, "UPDATE note SET project='atlas',revision=2 WHERE id=2")?
+        let result = context(db, pattern, args)?
+        assert scalar(db, matches, [result.clone()])? == "[3]"
+        assert std.json.Cursor.new(result).field("matches")?.index(0)?.field("match")?.as_str()? == "replacement"
+        assert search_ids(db, pattern, "cobalt")?.is_empty()
+    }
+}
+
+test "related notes resolve active inbound and outbound citations by revision" {
+    provide { SQLite, std.mem.Arena } {
+        let db = fresh()?
+        defer { let _ = SQLite.close(db) }
+        script(db, """
+            INSERT INTO note(title,body,status) VALUES
+              ('Start','notes 3, 2 and 1, 4, 2, 999','active'),
+              ('Inbound','[id 1]','active'), ('Other','row id 1, note 11','active'),
+              ('Old','note 1','archived');
+        """)?
+        let _ = edit(db, r#"{"operationId":"change","id":1,"expectedRevision":1,"body":"note 2"}"#)?
+        assert related(db, 1, "1")? == r#"{"outbound":[3,2],"inbound":[2]}"#
+        assert related(db, 1, "2")? == r#"{"outbound":[2],"inbound":[2]}"#
+    }
 }
 
 test "history, facts and index survive rollback, restoration and supersession" {
