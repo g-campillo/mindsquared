@@ -1,0 +1,73 @@
+namespace brain
+
+// Keep labels local. Only aggregate ranks leave the evaluator; neither
+// retrieval path receives the expected ID or the answer text.
+@derive(std.Json)
+priv struct Question {
+    priv query: str
+    priv expect: Vec<i64>
+}
+
+@derive(std.Json)
+priv struct Golden { priv queries: Vec<Question> }
+
+@derive(std.Json)
+priv struct Probe { priv id: i64, priv task: str }
+
+@derive(Copy, std.Json)
+priv struct Hit { priv id: i64 }
+
+@derive(std.Json)
+priv struct Matches { priv matches: Vec<Hit> }
+
+@derive(Copy, std.Json)
+priv struct Score { priv passed: i64 }
+
+pub fn evaluate(db: Database, pattern: regex.Matcher, input: str, tasks: bool) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError, std.json.Bad } {
+    let ranks: Vec<u64> = []
+    if tasks {
+        for line in input.trim().split("\n") {
+            let probe = std.json.decode<Probe>(line)?
+            let scope = scalar(db, "SELECT json_quote(coalesce(project,'')) FROM note WHERE id=?1 AND status='active'",
+                ["${probe.id}"])?
+            if scope.is_empty() { fail QueryError { message: "Unknown or retired probe target" } }
+            let project = std.json.decode<str>(scope)?
+            let result = context(db, pattern, Context { task: probe.task.clone(), project: project, budget_tokens: 4096 })?
+            let hits = std.json.decode<Matches>(result)?.matches
+            let rank: u64 = 0
+            for i in 0..hits.len() {
+                if hits[i].id == probe.id { rank = i + 1; break }
+            }
+            ranks.push(rank)
+        }
+    } else {
+        let golden = std.json.decode<Golden>(input)?
+        for row in golden.queries {
+            if row.expect.is_empty() || row.query.trim().is_empty() {
+                fail QueryError { message: "Expected a query and target IDs" }
+            }
+            let ids = search_ids(db, pattern, row.query)?
+            let rank: u64 = 0
+            for i in 0..ids.len() {
+                if row.expect.contains(ids[i]) { rank = i + 1; break }
+            }
+            ranks.push(rank)
+        }
+    }
+    if ranks.is_empty() { fail QueryError { message: "Empty evaluation" } }
+    let report = scalar(db, """
+        WITH stats AS (
+          SELECT count(*) AS n, sum(value=1) AS first,
+            sum(value BETWEEN 1 AND 3) AS top3, sum(value BETWEEN 1 AND 5) AS top5,
+            avg(coalesce(1.0/value,0)) AS mrr FROM json_each(?1)
+        )
+        SELECT json_object('queries',n,'first',first,'top3',top3,'top5',top5,
+          'recall@1',round(1.0*first/n,3),'recall@3',round(1.0*top3/n,3),
+          'recall@5',round(1.0*top5/n,3),'mrr',round(mrr,3),
+          'passed',top3>=n*coalesce(?2->>'$.gate."recall@3"',0)
+               AND top5>=n*coalesce(?2->>'$.gate."recall@5"',0)) FROM stats
+    """, [std.json.encode(ranks), if tasks { "{}" } else { input.clone() }])?
+    if std.json.decode<Score>(report)?.passed == 0 { fail QueryError { message: move report } }
+    report
+}

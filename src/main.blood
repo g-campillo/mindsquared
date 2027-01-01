@@ -71,7 +71,7 @@ priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, 
             tools.push(update_tool()?)
         }
         let catalog = mcp.Catalog.new(tools: move tools)?
-        let session = mcp.Session.new(mcp.Session.Config.new("brain-preview", "4.0.0-dev"), move catalog)?
+        let session = mcp.Session.new(mcp.Session.Config.new("brain", "4.0.0"), move catalog)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             if event is .CallTool(call) {
@@ -92,20 +92,32 @@ priv fn serve(db: Database, version: i64, writable: bool) -> u8 needs { SQLite, 
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
+    provide { SQLite } { run(std.os.args()) }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { SQLite, std.sys.Stdio } {
     if args.len() == 0 || args[0] == "--help" {
         std.sys.Stdio.eprintln(USAGE)
         return if args.len() == 0 { 2 } else { 0 }
     }
     let cmd = args[0]
+    if cmd == "init" {
+        if args.len() != 2 || args[1].is_empty() { std.sys.Stdio.eprintln("Usage: brain init NEW_DB"); return 2 }
+        provide { std.mem.Arena } {
+            initialize(args[1]) catch {
+                QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            return 0
+        }
+    }
     let copying = args.len() == 3 && (cmd == "migrate" || cmd == "migrate-reviewed" || cmd == "backup" || cmd == "restore")
     let server = args.len() == 1 || (args.len() == 2 && (cmd == "--write" || cmd == "mcp"))
-    let writable = args.len() == 2 && (cmd == "--write" || cmd == "edit")
+    let writable = args.len() == 2 && (cmd == "--write" || cmd == "edit" || cmd == "save")
     if !copying && !server && !valid_command(args) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    provide { SQLite, std.mem.Arena } {
+    provide { std.mem.Arena } {
         let source = if args.len() == 1 { args[0] } else { args[1] }
         if source.is_empty() { return 2 }
         let path = std.ffi.CStr.from_str(source) catch { std.Malformed { .. } => return 2 }
@@ -128,12 +140,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             return 0
         }
         let version = schema_version(db)
+        if cmd == "bind-review" && args.len() == 2 { return command(db, args) }
         if version == 1 && server && !writable { return serve(db, version, false) }
         if version != 2 {
-            std.sys.Stdio.eprintln("Expected a migrated schema v2 database (v1 is read-only)")
+            std.sys.Stdio.eprintln("Expected a schema 2 database; use init for a new store or migrate a schema 1 store")
             return 1
         }
-        if !server && cmd != "edit" { return command(db, args) }
+        if !server && (cmd == "doctor" || cmd == "config") { return command(db, args) }
         validate_store(db, writable) catch {
             QueryError { message } => { std.sys.Stdio.eprintln(message); return 1 }
         }

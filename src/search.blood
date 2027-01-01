@@ -55,16 +55,29 @@ priv fn collect(db: Database, args: SearchArgs, expr: str, mut rows: Results)
     }
 }
 
-pub fn search(db: Database, pattern: regex.Matcher, args: SearchArgs) -> str
+priv fn ranked(db: Database, words: Vec<str>, args: SearchArgs) -> (Results, u64)
     needs { SQLite, std.mem.Arena } fails { QueryError } {
-    let words = terms(pattern, args.query)
-    if words.is_empty() { return "query too generic, add a distinctive term" }
     let rows = Results {}
+    if words.is_empty() { return (move rows, 0) }
     collect(db, args, std.text.join(words, " AND "), mut rows)?
     let full = rows.ids.len()
     if full < args.k && words.len() > 1 {
         collect(db, args, std.text.join(words, " OR "), mut rows)?
     }
+    (move rows, full)
+}
+
+pub fn search_ids(db: Database, pattern: regex.Matcher, query: str) -> Vec<i64>
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let (rows, _) = ranked(db, terms(pattern, query), SearchArgs { query: query.clone(), compact: true, r#type: .None })?
+    rows.ids
+}
+
+pub fn search(db: Database, pattern: regex.Matcher, args: SearchArgs) -> str
+    needs { SQLite, std.mem.Arena } fails { QueryError } {
+    let words = terms(pattern, args.query)
+    if words.is_empty() { return "query too generic, add a distinctive term" }
+    let (rows, full) = ranked(db, words, args)?
     let total = rows.ids.len()
     if total == 0 { return "no hits" }
     let body = std.text.join(rows.lines, "\n")

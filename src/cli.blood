@@ -1,21 +1,29 @@
 namespace brain
 
 pub const USAGE: str = """
-    brain-preview [mcp | --write] DB
-    brain-preview migrate|backup|restore SOURCE NEW_DB
-    brain-preview migrate-reviewed SOURCE NEW_DB < annotations.json
-    brain-preview doctor|overview DB
-    brain-preview search DB -q QUERY [-k COUNT]
-    brain-preview get DB ID [summary|facts|excerpt|full]
-    brain-preview recent DB [COUNT]
-    brain-preview review DB [AFTER_ID]
-    brain-preview check-save DB < save.json
-    brain-preview edit DB < update.json
+    brain init NEW_DB
+    brain [mcp | --write] DB
+    brain migrate|backup|restore SOURCE NEW_DB
+    brain bind-review SOURCE < reviews.json > manifest.json
+    brain migrate-reviewed SOURCE NEW_DB < manifest.json
+    brain doctor|overview DB
+    brain config DB ABSOLUTE_BINARY [--write]
+    brain eval DB < golden.json
+    brain eval-context DB < probes.jsonl
+    brain search DB -q QUERY [-k COUNT]
+    brain context DB < task.json
+    brain get DB ID [summary|facts|excerpt|full]
+    brain recent DB [COUNT]
+    brain review DB [AFTER_ID]
+    brain check-save|save DB < save.json
+    brain edit DB < update.json
 """
 
 pub fn valid_command(args: Vec<str>) -> bool {
     match args[0] {
-        "doctor" | "overview" | "edit" | "check-save" => args.len() == 2
+        "doctor" | "overview" | "context" | "edit" | "check-save" | "save" | "bind-review" |
+        "eval" | "eval-context" => args.len() == 2
+        "config" => args.len() == 3 || (args.len() == 4 && args[3] == "--write")
         "recent" | "review" => args.len() == 2 || args.len() == 3
         "get" => args.len() == 3 || args.len() == 4
         "search" => (args.len() == 4 || (args.len() == 6 && args[4] == "-k")) &&
@@ -38,9 +46,33 @@ priv fn doctor(db: Database) -> str needs { SQLite, std.mem.Arena } fails { Quer
 pub fn command(db: Database, args: Vec<str>) -> u8 needs { SQLite, std.mem.Arena, std.sys.Stdio } {
     try {
         let cmd = args[0]
-        if cmd != "doctor" && cmd != "edit" { validate_store(db, false)? }
         let result = match cmd {
+            "bind-review" => {
+                if schema_version(db) != 1 { fail QueryError { message: "Expected schema 1 review source" } }
+                let raw = std.sys.Stdio.read_all_bytes(16777216)?.into_str()?
+                // Read the entire batch from one snapshot, even if another
+                // process changes the source while we compute fingerprints.
+                script(db, "BEGIN")?
+                defer { let _ = SQLite.exec(db, c"ROLLBACK") }
+                std.json.encode(reviews(db, raw, true)?)
+            }
             "doctor" => doctor(db)?
+            "config" => {
+                if !args[1].starts_with("/") || !args[2].starts_with("/") {
+                    fail QueryError { message: "Supply absolute database and executable paths" }
+                }
+                let _ = doctor(db)?
+                let params: Vec<str> = []
+                if args.len() == 4 { params.push("--write") }
+                params.push(args[1].clone())
+                let binary = std.json.encode(args[2])
+                let argv = std.json.encode(params)
+                "{\"mcpServers\":{\"brain\":{\"type\":\"stdio\",\"command\":$binary,\"args\":$argv}}}"
+            }
+            "eval" | "eval-context" => {
+                let raw = std.sys.Stdio.read_all_bytes(16777216)?.into_str()?
+                evaluate(db, word_pattern()?, raw, cmd == "eval-context")?
+            }
             "overview" => overview(db)?
             "review" => {
                 let after = if args.len() == 3 { std.num.parse_i64(args[2])? } else { 0 }
@@ -60,10 +92,12 @@ pub fn command(db: Database, args: Vec<str>) -> u8 needs { SQLite, std.mem.Arena
                 if text == "no hits" || text.starts_with("query too generic") { fail QueryError { message: text } }
                 text
             }
-            "edit" | "check-save" => {
+            "edit" | "save" | "check-save" | "context" => {
                 let raw = std.sys.Stdio.read_all_bytes(8388608)?.into_str()?
                 validate_fields(raw)?
                 if cmd == "edit" { write(db, .Update(std.json.decode<Update>(raw)?))? }
+                else if cmd == "save" { write(db, .Save(std.json.decode<Save>(raw)?))? }
+                else if cmd == "context" { context(db, word_pattern()?, context_args(raw)?)? }
                 else { check_save(db, std.json.decode<Save>(raw)?)? }
             }
             _ => return 2
@@ -74,7 +108,7 @@ pub fn command(db: Database, args: Vec<str>) -> u8 needs { SQLite, std.mem.Arena
         QueryError { message } => { std.sys.Stdio.eprintln(message); 1 }
         regex.Refused { why, .. } => { std.sys.Stdio.eprintln(why); 1 }
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read stdin or write stdout"); 1 }
-        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Expected matching tool arguments on stdin"); 2 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Expected JSON matching the command on stdin"); 2 }
         _ => { std.sys.Stdio.eprintln(USAGE); 2 }
     }
 }

@@ -1,0 +1,135 @@
+namespace brain
+
+// Drive the real CLI and MCP loop. Only the process arguments and streams
+// are simulated; each test has a private directory with real SQLite files.
+priv fn invoke(args: Vec<str>, input: str = "", ok: bool = true) -> str
+    needs { SQLite, std.r#test.Asserts } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let code = run(args)
+        let result = std.sys.Stdio.Capture.stdout_text()?
+        let error = std.sys.Stdio.Capture.stderr_text()?
+        assert (code == 0) == ok
+        if ok { assert error == "" } else { assert result == "" }
+        result
+    }
+}
+
+test "init never overwrites, backup and restore preserve revisions and receipts" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("notes.db")?
+        let backup = dir.join("saved.db")?
+        let copy = dir.join("restored.db")?
+        let _ = invoke(["doctor", path.clone()], "", false)?
+        let _ = invoke(["init", path.clone()])?
+        let save = r#"{"operationId":"create","title":"Cache","summary":"Refresh indigo"}"#
+        let result = invoke(["save",path.clone()], save)?
+        assert result.contains("\"revision\":1")
+        let _ = invoke(["init", path.clone()], "", false)?
+        let _ = invoke(["edit",path.clone()], r#"{"id":1,"operationId":"edit","expectedRevision":1,"verify":true}"#)?
+        let _ = invoke(["backup",path.clone(),backup.clone()])?
+        let _ = invoke(["restore",backup.clone(),copy.clone()])?
+        let _ = invoke(["restore",backup.clone(),copy.clone()], "", false)?
+        assert invoke(["save",copy.clone()], save)? == result
+        assert invoke(["get",copy.clone(),"1"])?.contains("\"revision\":2")
+        assert invoke(["doctor",copy.clone()])?.contains("\"operations\":2")
+        assert invoke(["context",copy.clone()], r#"{"task":"indigo"}"#)?.contains("Refresh indigo")
+        assert invoke(["config",copy.clone(),"/bin/brain","--write"])?.contains("\"args\":[\"--write\",")
+        assert !invoke(["config",copy.clone(),"/bin/brain"])?.contains("--write")
+        let _ = invoke(["context",copy.clone()], r#"{"task":"indigo","project":""}"#, false)?
+        let _ = invoke(["edit",copy.clone()], r#"{"id":1,"operationId":"retry","expectedRevision":1,"archive":true}"#, false)?
+        let _ = invoke(["save",copy.clone()], save.replace("create", "duplicate"), false)?
+        let _ = invoke(["save",copy.clone()], save.replace("indigo", "red"), false)?
+        assert invoke(["doctor",copy.clone()])?.contains("\"operations\":2")
+    }
+}
+
+priv const START: str = """
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+    {"jsonrpc":"2.0","method":"notifications/initialized"}
+    {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"""
+
+priv fn request(id: i64, tool: str, json: str) -> str {
+    """
+        {"jsonrpc":"2.0","id":$id,"method":"tools/call","params":{"name":"brain_$tool","arguments":$json}}
+    """
+}
+
+test "stdio advertises only allowed tools and serves all seven against one store" {
+    provide { SQLite, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("session.db")?
+        let _ = invoke(["init", path.clone()])?
+        let save = request(3, "save", r#"{"title":"Quartz","summary":"Restart celery","operationId":"once"}"#)
+        let read = invoke(["mcp",path.clone()], "$START\n$save\n")?
+        for tool in ["get","recent","search","overview","context"] { assert read.contains("\"name\":\"brain_$tool\"") }
+        assert !read.contains("\"name\":\"brain_save\"")
+        assert !read.contains("\"name\":\"brain_update\"")
+        assert invoke(["doctor",path.clone()])?.contains("\"records\":0")
+        let calls: Vec<str> = [
+            START.clone(), save.clone(),
+            request(4, "update", r#"{"operationId":"verify","id":1,"expectedRevision":1,"verify":true}"#),
+            request(5, "context", r#"{"task":"quartz","structured":true}"#),
+            request(6, "search", r#"{"query":"celery","compact":true}"#),
+            request(7, "get", r#"{"id":1,"revision":1,"structured":true}"#),
+            request(8, "recent", r#"{"structured":true}"#),
+            request(9, "overview", r#"{"structured":true}"#),
+        ]
+        let text = std.text.join(calls, "\n")
+        let reply = invoke(["--write",path.clone()], "$text\n")?
+        let lines = reply.trim().split("\n")
+        assert lines.len() == 9
+        assert lines[0].contains("\"name\":\"brain\"")
+        assert lines[1].contains("\"name\":\"brain_save\"")
+        assert lines[1].contains("\"name\":\"brain_update\"")
+        assert !reply.contains("\"isError\":true") && !reply.contains("\"error\":")
+        assert lines[4].contains("\"structuredContent\"") && lines[4].contains("\"freshness\":\"verified\"")
+        assert lines[5].contains("[id 1") && !lines[5].contains("Restart celery")
+        assert lines[6].contains("\"currentRevision\":2") && lines[6].contains("\"revision\":1")
+        assert lines[7].contains("Quartz") && lines[8].contains("\"active\":1")
+        let bad = request(10, "get", r#"{"id":1,"revision":null}"#)
+        assert invoke([path.clone()], "$START\n$bad\n")?.contains("\"isError\":true")
+    }
+}
+
+test "reviewed migration requires complete unchanged evidence and valid replacements" {
+    provide { SQLite, std.sys.Host, std.mem.Arena } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("legacy.db")?
+        let target = dir.join("new.db")?
+        std.sys.write_text(source, "")?
+        let .Some(db) = SQLite.open(std.ffi.CStr.from_str(source)?, 1) else { fail QueryError { message: "fixture" } }
+        defer { let _ = SQLite.close(db) }
+        script(db, """
+            CREATE TABLE note(id INTEGER PRIMARY KEY,title,body,type,status,project,site,jira,source,
+                              tags,superseded_by,created_at,updated_at);
+            CREATE TABLE note_fts(id);
+            CREATE TRIGGER note_ai AFTER INSERT ON note BEGIN SELECT 1; END;
+            CREATE TRIGGER note_ad AFTER DELETE ON note BEGIN SELECT 1; END;
+            CREATE TRIGGER note_au AFTER UPDATE ON note BEGIN SELECT 1; END;
+            INSERT INTO note VALUES(7,'Old','雪','decision','active','atlas',NULL,NULL,NULL,'',NULL,'t','t'),
+                                   (9,'New','Text','decision','active','atlas',NULL,NULL,NULL,'',NULL,'t','t');
+            PRAGMA user_version=1;
+        """)?
+        let old = r#"{"id":7,"summary":"Old","facts":[],"supersededBy":9,"reason":"Replaced"}"#
+        let new = r#"{"id":9,"summary":"New","facts":[{"kind":"fix","text":"Reset"}]}"#
+        let _ = invoke(["bind-review",source.clone()], old, false)?
+        let _ = invoke(["bind-review",source.clone()], "$old\n$old", false)?
+        let _ = invoke(["bind-review",source.clone()], "$old\n$new".replace("By\":9","By\":7"), false)?
+        let manifest = invoke(["bind-review",source.clone()], "$old\n$new")?
+        assert manifest.contains("v3:9")
+        script(db, "UPDATE note SET body='Changed' WHERE id=7")?
+        let _ = invoke(["migrate-reviewed",source.clone(),target.clone()], manifest, false)?
+        script(db, "UPDATE note SET body='雪' WHERE id=7")?
+        let _ = invoke(["migrate-reviewed",source.clone(),target.clone()], manifest)?
+        let result = invoke(["get",target.clone(),"7"])?
+        assert result.contains("雪") && result.contains("\"supersededBy\":9")
+        assert invoke(["doctor", target.clone()])?.contains("\"history\":1")
+        assert schema_version(db) == 1
+    }
+}

@@ -3,6 +3,7 @@ Package {
     entry: "brain.main"
     toolchain: "0.0.28"
     caps: [.Stdio, .Env]
+    test_caps: [.Fs]
     deps: [
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
@@ -10,6 +11,6 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["brain_*", "sqlite3_close", "sqlite3_step", "sqlite3_finalize", "sqlite3_column_int64", "sqlite3_column_bytes"]
-        common: Link { c_sources: ["sqlite.c"], libs: ["sqlite3"] }
+        common: Link { c_sources: ["src/sqlite.c"], libs: ["sqlite3"] }
     }
 }
