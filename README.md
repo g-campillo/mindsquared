@@ -24,7 +24,7 @@ Brain uses SQLite FTS5 and BM25 to find relevant notes. The agent can read a sin
 
 Brain is written in [Blood](https://github.com/anomalyco/blood). It builds into one executable linked to system SQLite through a small C adapter.
 
-**Tested on Apple Silicon macOS** with Xcode Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Put `blood` on your `PATH`. Use SQLite 3.45 or newer with FTS5 and JSON support. Run the blocks in the same shell so `BIN` and `DB` stay available.
+**Tested on Apple Silicon macOS** with Xcode Command Line Tools (Apple Clang 17 or newer) and [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Put `blood` on your `PATH`. Use SQLite 3.45 or newer with FTS5 and JSON support. Run the blocks in the same shell so `BIN` and `DB` stay available.
 
 ### 1. Build the server
 

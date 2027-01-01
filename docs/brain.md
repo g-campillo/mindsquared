@@ -1,6 +1,6 @@
 # Brain internals
 
-The root `package.blood` pins Blood 0.0.28 and declares the MCP, stdio and
+The root `package.blood` pins Blood 0.0.30 and declares the MCP, stdio and
 regex packages. Commit `package.lock` with dependency changes. `src/main.blood`
 dispatches CLI commands and runs the MCP stdio loop. `src/sqlite.c` handles
 SQLite pointers, buffer lifetimes and file publication. The schema, queries,
